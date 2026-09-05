@@ -23,7 +23,7 @@ const {
   mockLogSystem: vi.fn(),
 }))
 
-import { executeCronToolCall, CRON_TOOLS, parsedToScheduleConfig, createFirstExecution } from '../tools'
+import { executeCronToolCall, CRON_TOOLS, CRON_SYSTEM_PROMPT, parsedToScheduleConfig, createFirstExecution } from '../tools'
 import { getCronEngine } from '../engine'
 
 // Mock dependencies
@@ -87,6 +87,29 @@ describe('CRON_TOOLS', () => {
     expect(params.properties.prompt.type).toBe('string')
     expect(params.properties.silent.type).toBe('boolean')
     expect(params.properties.outputFormat.type).toBe('string')
+  })
+
+  it('update_scheduled_task 应声明 schedule_type 与 schedule_config（与实现一致，模型可结构化传参）', () => {
+    const updateTool = CRON_TOOLS.find((t) => t.function.name === 'update_scheduled_task')
+    expect(updateTool).toBeDefined()
+
+    const props = updateTool!.function.parameters.properties as Record<string, any>
+    // 实现已支持 schedule_type + schedule_config 结构化改调度，schema 必须声明
+    expect(props.schedule_type).toBeDefined()
+    expect(props.schedule_type.enum).toEqual(['oneTime', 'cron', 'interval'])
+    expect(props.schedule_config).toBeDefined()
+    expect(props.schedule_config.type).toBe('object')
+    // schedule 调度串参数保留向后兼容
+    expect(props.schedule).toBeDefined()
+    expect(props.schedule.type).toBe('string')
+  })
+})
+
+describe('CRON_SYSTEM_PROMPT', () => {
+  it('update 指引应包含结构化传参说明（schedule_type + schedule_config）', () => {
+    expect(CRON_SYSTEM_PROMPT).toContain('schedule_type')
+    expect(CRON_SYSTEM_PROMPT).toContain('schedule_config')
+    expect(CRON_SYSTEM_PROMPT).toContain('update_scheduled_task')
   })
 })
 
@@ -797,6 +820,35 @@ describe('TC-TOOL 单任务工具改造', () => {
     }))
     expect(mockCreateExecution).toHaveBeenCalled()
     expect(mockRegisterTask).toHaveBeenCalled()
+  })
+
+  it('update 用 schedule_type+schedule_config 改时间成功（真实链路：cron 08:00 → 09:30）', async () => {
+    const { getTask, getUserTasks, updateTask } = await import('../store')
+    const { parseSchedule, calculateNextRun } = await import('../parser')
+
+    const task = makeCronTask({ id: 'task-0002', scheduleType: 'cron', scheduleCron: '0 8 * * *', scheduleRaw: '0 8 * * *' })
+    vi.mocked(getTask).mockReturnValue(task)
+    vi.mocked(getUserTasks).mockReturnValue([task])
+    vi.mocked(parseSchedule).mockReturnValue({ type: 'cron', cron: '30 09 * * *' })
+    vi.mocked(calculateNextRun).mockReturnValue(Math.floor(Date.now() / 1000) + 5400)
+
+    // 参数完全按 update schema 声明的结构化字段构造（模型视角）
+    const result = await executeCronToolCall('update_scheduled_task', {
+      task_id: 'task-0002',
+      schedule_type: 'cron',
+      schedule_config: { time: '09:30' },
+    }, '123456')
+
+    expect(result).toContain('已更新')
+    // buildScheduleFromConfig 由 time "09:30" 构建 cron 表达式 "30 09 * * *" 并重新解析
+    expect(parseSchedule).toHaveBeenCalledWith('30 09 * * *')
+    expect(updateTask).toHaveBeenCalledWith('task-0002', expect.objectContaining({
+      scheduleType: 'cron',
+      scheduleCron: '30 09 * * *',
+      scheduleRaw: '30 09 * * *',
+      status: null,
+      nextRunAt: expect.any(Number),
+    }))
   })
 
   it('TC-TOOL-006: delete 删除任务与执行记录并注销引擎，日志事件 cron.task_deleted', async () => {

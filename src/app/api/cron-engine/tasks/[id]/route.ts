@@ -8,6 +8,7 @@
 
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { logger } from '@/lib/logger'
 import { parseSchedule } from '@/lib/cron/parser'
 import { getCronEngine } from '@/lib/cron/engine'
 import { rowToEngineTask } from '@/lib/cron/engine/row-to-task'
@@ -174,7 +175,7 @@ export async function DELETE(request: Request, { params }: RouteParams) {
 
     const existing = db.prepare(`
       SELECT * FROM cron_tasks WHERE id = ?
-    `).get(id) as { id: string; name: string } | undefined
+    `).get(id) as { id: string; user_id: string; name: string; schedule_type: string } | undefined
 
     if (!existing) {
       return NextResponse.json({ success: false, message: '任务不存在' }, { status: 404 })
@@ -192,6 +193,13 @@ export async function DELETE(request: Request, { params }: RouteParams) {
     // 从引擎注销
     const engine = getCronEngine()
     engine.unregisterTask(id)
+
+    logger.logSystem('cron.task_deleted', {
+      userId: existing.user_id,
+      taskId: existing.id,
+      taskName: existing.name,
+      scheduleType: existing.schedule_type,
+    })
 
     return NextResponse.json({
       success: true,

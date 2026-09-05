@@ -48,7 +48,9 @@ export const CRON_SYSTEM_PROMPT = `## 定时任务管理
 - 单次任务执行成功后自动标记为"执行完成"并保留，用户可手动删除；修改其调度规则可重新激活
 - 循环/间隔任务执行后自动计算下次执行时间；间隔任务到达截止时间自动停止（标记已过期）
 - 其他操作：查看任务 list_scheduled_tasks；查看详情与执行历史 get_scheduled_task_detail；
-  修改任务 update_scheduled_task；删除任务 delete_scheduled_task；暂停/恢复 pause_scheduled_task / resume_scheduled_task`
+  修改任务 update_scheduled_task；删除任务 delete_scheduled_task；暂停/恢复 pause_scheduled_task / resume_scheduled_task
+- 修改任务调度时，优先使用结构化参数 schedule_type + schedule_config（而非 schedule 字符串），
+  如把任务改为每天 9:30 → schedule_type: "cron", schedule_config: { time: "09:30" }；改为 10 分钟间隔 → schedule_type: "interval", schedule_config: { interval_value: 10, interval_unit: "m" }`
 
 // ============ 工具定义（OpenAI 格式） ============
 
@@ -152,9 +154,29 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
             type: 'string',
             description: '新的任务名称（可选）',
           },
+          schedule_type: {
+            type: 'string',
+            description: '新的任务类型（可选，修改调度时与 schedule_config 同时提供）：oneTime（单次执行）、cron（循环执行）、interval（间隔执行）',
+            enum: ['oneTime', 'cron', 'interval'],
+          },
+          schedule_config: {
+            type: 'object',
+            description: '新的调度配置（可选，修改调度时与 schedule_type 同时提供），字段同 create_scheduled_task 的 schedule_config',
+            properties: {
+              at: { type: 'string', description: '[oneTime] 执行时间，格式 "YYYY-MM-DDTHH:mm" 或 "HH:mm"' },
+              time: { type: 'string', description: '[cron] 执行时间，格式 "HH:mm"' },
+              weekdays: { type: 'array', items: { type: 'number' }, description: '[cron] 星期几，1=周一~7=周日' },
+              months: { type: 'array', items: { type: 'number' }, description: '[cron] 月份，1-12' },
+              days: { type: 'array', items: { type: 'number' }, description: '[cron] 日期，1-31' },
+              first_run: { type: 'string', description: '[interval] 首次执行时间' },
+              interval_value: { type: 'number', description: '[interval] 间隔数值' },
+              interval_unit: { type: 'string', description: '[interval] 间隔单位：m(分钟)/h(小时)/d(天)' },
+              end_time: { type: 'string', description: '[interval] 截止时间（选填），格式 "YYYY-MM-DDTHH:mm"' },
+            },
+          },
           schedule: {
             type: 'string',
-            description: '新的调度规则（可选），格式同 create_scheduled_task',
+            description: '新的调度规则（可选，向后兼容，优先使用 schedule_type + schedule_config）。调度串示例："every 10m"（每 10 分钟）、"0 8 * * 1"（每周一 8 点）、"at 2026-09-06T08:00"（指定时刻执行一次）',
           },
           prompt: {
             type: 'string',

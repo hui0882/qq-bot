@@ -122,14 +122,20 @@ export async function executeToolCall(userId: number, toolName: string, args: Re
     case 'update_scheduled_task':
     case 'delete_scheduled_task':
     case 'pause_scheduled_task':
-    case 'resume_scheduled_task': {
+    case 'resume_scheduled_task':
+    case 'batch_create_scheduled_tasks':
+    case 'batch_update_scheduled_tasks':
+    case 'batch_delete_scheduled_tasks':
+    case 'batch_pause_resume_scheduled_tasks': {
       try {
         const { executeCronToolCall } = await import('@/lib/cron/tools')
         const message = await executeCronToolCall(toolName, args as Record<string, any>, String(userId))
-        // executeCronToolCall 以字符串表达结果，失败时统一以 "X失败：" 前缀开头，
-        // 或包含 "❌" 标记（如 "任务不存在"）。据此判定真实成败，避免失败被伪装成成功。
+        // executeCronToolCall 以字符串表达结果，失败时统一以 "X失败：" 前缀开头（含批量
+        // 工具的 "批量X失败："），或包含 "❌" 标记（如 "任务不存在"）。据此判定真实成败，
+        // 避免失败被伪装成成功。批量完成消息（"批量操作完成：成功 X / 失败 Y"，含部分失败）
+        // 不整体判失败，逐条明细已自带 ✅/❌ 标记。
         const success =
-          !/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败)/.test(message) &&
+          !/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败|批量创建失败|批量更新失败|批量删除失败|批量暂停失败|批量恢复失败|批量操作失败)/.test(message) &&
           !message.startsWith('未知的定时任务工具') &&
           !message.startsWith('❌')
         return { success, message }
