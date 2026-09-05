@@ -220,6 +220,50 @@ export function initDatabase(): void {
     )
   `)
 
+  // 12. 学校课表/凭证表（csust 课表+电费接入）
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS school_timetable (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      term TEXT NOT NULL,
+      day_of_week INTEGER NOT NULL,
+      slot TEXT NOT NULL,
+      slot_start INTEGER NOT NULL,
+      course_name TEXT NOT NULL,
+      teacher TEXT,
+      classroom TEXT,
+      weeks TEXT NOT NULL,
+      time_range TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(user_id, term, day_of_week, slot, course_name)
+    )
+  `)
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_school_timetable_user_term_day
+      ON school_timetable (user_id, term, day_of_week)
+  `)
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS school_timetable_meta (
+      user_id TEXT NOT NULL,
+      term TEXT NOT NULL,
+      term_start_date TEXT,
+      active INTEGER NOT NULL DEFAULT 0,
+      imported_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, term)
+    )
+  `)
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS school_sessions (
+      user_id TEXT NOT NULL,
+      school TEXT NOT NULL,
+      credential TEXT NOT NULL,
+      saved_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, school)
+    )
+  `)
+
   // 创建索引
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_user_settings_user_id ON user_settings(user_id);
