@@ -452,7 +452,9 @@ describe('CronEngine - 全流程防毒化（loadTasks → recover → buffer，�
       created_at: now,
       updated_at: now,
     }
-    // loadTasks 读到这条任务；findRunning/findMissed 走默认空表
+    // 启动修复（repairCronTasks）与 loadTasks 各读一次任务表，均返回这条毒化行；
+    // 该行未过期且类型正确，修复无动作
+    mockAll.mockReturnValueOnce([cronTaskRow] as any)
     mockAll.mockReturnValueOnce([cronTaskRow] as any)
     // findPendingByTask → 无 pending；getExecutionById → 读回归一化后的执行行
     queueCreateFlow(makePendingRow({ id: 'exec-1', task_id: 'legacy-task', scheduled_at: 2_000_000_000_000 }))

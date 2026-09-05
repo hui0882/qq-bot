@@ -9,9 +9,11 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { parseSchedule } from '@/lib/cron/parser'
-import { getCronEngine, normalizeScheduleAtSeconds } from '@/lib/cron/engine'
+import { getCronEngine } from '@/lib/cron/engine'
+import { rowToEngineTask } from '@/lib/cron/engine/row-to-task'
 import { cancelPendingByTask, deleteExecutionsByTask } from '@/lib/cron/engine/processor'
 import type { Task, ScheduleConfig } from '@/lib/cron/engine/types'
+import type { CronTaskDbRow } from '@/lib/cron/engine/row-to-task'
 
 interface RouteParams {
   params: Promise<{ id: string }>
@@ -28,36 +30,13 @@ export async function GET(request: Request, { params }: RouteParams) {
 
     const row = db.prepare(`
       SELECT * FROM cron_tasks WHERE id = ?
-    `).get(id) as {
-      id: string
-      user_id: string
-      name: string
-      description: string | null
-      schedule_raw: string
-      schedule_type: string
-      schedule_cron: string | null
-      schedule_interval: number | null
-      schedule_at: number | null
-      end_time: number | null
-      prompt: string
-      tools: string | null
-      output_format: string
-      enabled: number
-      next_run_at: number | null
-      last_run_at: number | null
-      last_run_status: string | null
-      last_run_error: string | null
-      run_count: number
-      silent: number
-      created_at: number
-      updated_at: number
-    } | undefined
+    `).get(id) as CronTaskDbRow | undefined
 
     if (!row) {
       return NextResponse.json({ success: false, message: '任务不存在' }, { status: 404 })
     }
 
-    const task = rowToTask(row)
+    const task = rowToEngineTask(row)
 
     // 获取执行记录
     const executions = db.prepare(`
@@ -108,30 +87,7 @@ export async function PUT(request: Request, { params }: RouteParams) {
 
     const existing = db.prepare(`
       SELECT * FROM cron_tasks WHERE id = ?
-    `).get(id) as {
-      id: string
-      user_id: string
-      name: string
-      description: string | null
-      schedule_raw: string
-      schedule_type: string
-      schedule_cron: string | null
-      schedule_interval: number | null
-      schedule_at: number | null
-      end_time: number | null
-      prompt: string
-      tools: string | null
-      output_format: string
-      enabled: number
-      next_run_at: number | null
-      last_run_at: number | null
-      last_run_status: string | null
-      last_run_error: string | null
-      run_count: number
-      silent: number
-      created_at: number
-      updated_at: number
-    } | undefined
+    `).get(id) as CronTaskDbRow | undefined
 
     if (!existing) {
       return NextResponse.json({ success: false, message: '任务不存在' }, { status: 404 })
@@ -148,7 +104,7 @@ export async function PUT(request: Request, { params }: RouteParams) {
     if (body.enabled !== undefined) updates.enabled = body.enabled ? 1 : 0
     if (body.endTime !== undefined) updates.end_time = body.endTime || null
 
-    // 处理调度规则更新
+    // 处理调度规则更新（修改调度 → 清空终态，重新激活，TC-STATE-007）
     if (body.schedule !== undefined && typeof body.schedule === 'string') {
       try {
         const legacyParsed = parseSchedule(body.schedule)
@@ -159,12 +115,18 @@ export async function PUT(request: Request, { params }: RouteParams) {
         updates.schedule_cron = newSchedule.expression || null
         updates.schedule_interval = newSchedule.interval || null
         updates.schedule_at = newSchedule.at ? newSchedule.at : null
+        updates.status = null
       } catch (parseError) {
         return NextResponse.json(
           { success: false, message: `调度规则解析失败: ${parseError instanceof Error ? parseError.message : String(parseError)}` },
           { status: 400 }
         )
       }
+    }
+
+    // 截止时间属于调度规则的一部分，修改时同样重新激活
+    if (body.endTime !== undefined) {
+      updates.status = null
     }
 
     if (Object.keys(updates).length === 0) {
@@ -186,8 +148,8 @@ export async function PUT(request: Request, { params }: RouteParams) {
 
     // 重新注册到引擎
     const engine = getCronEngine()
-    const updatedRow = db.prepare('SELECT * FROM cron_tasks WHERE id = ?').get(id) as typeof existing
-    const updatedTask = rowToTask(updatedRow)
+    const updatedRow = db.prepare('SELECT * FROM cron_tasks WHERE id = ?').get(id) as CronTaskDbRow
+    const updatedTask = rowToEngineTask(updatedRow)
     engine.registerTask(updatedTask)
 
     return NextResponse.json({
@@ -242,75 +204,6 @@ export async function DELETE(request: Request, { params }: RouteParams) {
 }
 
 // ============ 辅助函数 ============
-
-function rowToTask(row: {
-  id: string
-  user_id: string
-  name: string
-  description: string | null
-  schedule_raw: string
-  schedule_type: string
-  schedule_cron: string | null
-  schedule_interval: number | null
-  schedule_at: number | null
-  end_time: number | null
-  prompt: string
-  tools: string | null
-  output_format: string
-  enabled: number
-  next_run_at: number | null
-  last_run_at: number | null
-  last_run_status: string | null
-  last_run_error: string | null
-  run_count: number
-  silent: number
-  created_at: number
-  updated_at: number
-}): Task {
-  const scheduleAtSeconds = normalizeScheduleAtSeconds(row.schedule_at)
-
-  let schedule: ScheduleConfig
-
-  switch (row.schedule_type) {
-    case 'at':
-      schedule = { type: 'oneTime', at: scheduleAtSeconds }
-      break
-    case 'every':
-      schedule = { type: 'interval', interval: row.schedule_interval || undefined }
-      break
-    case 'cron':
-    default:
-      schedule = { type: 'cron', expression: row.schedule_cron || row.schedule_raw }
-      break
-  }
-
-  return {
-    id: row.id,
-    userId: row.user_id,
-    name: row.name,
-    description: row.description || undefined,
-    schedule,
-    scheduleRaw: row.schedule_raw,
-    prompt: row.prompt,
-    tools: row.tools ? JSON.parse(row.tools) : undefined,
-    outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-    enabled: row.enabled === 1,
-    endTime: row.end_time || undefined,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    // ===== 旧字段（前端消费，单位对齐：时间戳一律毫秒） =====
-    scheduleType: row.schedule_type as 'at' | 'every' | 'cron',
-    scheduleCron: row.schedule_cron || undefined,
-    scheduleInterval: row.schedule_interval || undefined,
-    scheduleAt: scheduleAtSeconds ? scheduleAtSeconds * 1000 : undefined,
-    nextRunAt: row.next_run_at || undefined,
-    lastRunAt: row.last_run_at || undefined,
-    lastRunStatus: row.last_run_status || undefined,
-    lastRunError: row.last_run_error || undefined,
-    runCount: row.run_count || 0,
-    silent: row.silent === 1,
-  }
-}
 
 function rowToExecution(row: {
   id: string
