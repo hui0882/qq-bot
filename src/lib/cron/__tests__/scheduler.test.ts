@@ -12,7 +12,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 // Hoisted 共享 db mock（引擎内部多处 prepare 复用同一组 get/run/all，
 // 便于按调用顺序控制返回值；prepare 本体可断言 SQL，供 CAS 抢占用例使用）
 const { mockPrepare, mockGet, mockRun, mockAll } = vi.hoisted(() => ({
-  mockPrepare: vi.fn(() => ({})),
+  mockPrepare: vi.fn((_sql?: string) => ({})),
   mockGet: vi.fn(),
   mockRun: vi.fn(),
   mockAll: vi.fn(),
