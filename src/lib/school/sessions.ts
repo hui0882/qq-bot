@@ -35,6 +35,8 @@ export function deleteSession(userId: string, school: string): void {
 }
 
 // ---- 按用户互斥的登录 ----
+// 单校假设：互斥键仅含 userId。当前仅 'csust' 一校无影响；未来多校需改为
+// per-user 登录队列（跨校串行防互踢）+ 按 (userId, school) 持久化，而非简单加 school 进键。
 const loginInflight = new Map<string, Promise<CsustCredential>>()
 
 async function loginAndSave(userId: string, school: string, creds: { username: string; password: string }): Promise<CsustCredential> {
