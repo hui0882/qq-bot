@@ -784,12 +784,16 @@ describe('TC-TOOL 单任务工具改造', () => {
     }, '123456')
 
     expect(result).toContain('已更新')
+    // 重新解析
     expect(parseSchedule).toHaveBeenCalledWith('at 2026-09-06T10:00')
+    // 重算 next_run：calculateNextRun 参与且新 next_run 一并落库
+    expect(calculateNextRun).toHaveBeenCalled()
     // 重建流程：取消旧 pending → 更新字段并清空终态 → 重建 Execution → 注册引擎
     expect(mockCancelPendingByTask).toHaveBeenCalledWith('task-0001')
     expect(updateTask).toHaveBeenCalledWith('task-0001', expect.objectContaining({
       scheduleType: 'at',
       status: null,
+      nextRunAt: expect.any(Number),
     }))
     expect(mockCreateExecution).toHaveBeenCalled()
     expect(mockRegisterTask).toHaveBeenCalled()
@@ -909,6 +913,8 @@ describe('TC-TOOL 单任务工具改造', () => {
     }, '123456')
 
     expect(result).toContain('定时任务创建成功')
+    // 恰好第 20 个：真实落库（mock store 收到创建调用）
+    expect(createTask).toHaveBeenCalled()
   })
 
   it('TC-TOOL-010: 前缀匹配多个任务 → 明确报错；ID 不存在 → 任务不存在', async () => {
@@ -922,6 +928,8 @@ describe('TC-TOOL 单任务工具改造', () => {
 
     const ambiguous = executeCronToolCall('get_scheduled_task_detail', { task_id: 'abc123' }, '123456')
     await expect(ambiguous).rejects.toThrow('匹配到多个任务')
+    // 明确报错需带引导语
+    await expect(ambiguous).rejects.toThrow('请提供更完整的 ID')
 
     vi.mocked(getUserTasks).mockReturnValue([])
     const missing = await executeCronToolCall('get_scheduled_task_detail', { task_id: 'zzzz99' }, '123456')
@@ -947,6 +955,22 @@ describe('TC-TOOL 单任务工具改造', () => {
     expect(result).toContain('更新失败')
     expect(result).toContain('无法识别的调度规则')
     expect(updateTask).not.toHaveBeenCalled()
+  })
+
+  it('TC-TOOL-011: 空 prompt（空字符串）创建 → 明确报错且不创建', async () => {
+    const { createTask, getUserTaskCount } = await import('../store')
+
+    vi.mocked(getUserTaskCount).mockReturnValue(0)
+
+    const result = await executeCronToolCall('create_scheduled_task', {
+      name: '测试',
+      schedule_type: 'cron',
+      schedule_config: { time: '09:00' },
+      prompt: '',
+    }, '123456')
+
+    expect(result).toContain('缺少任务提示词')
+    expect(createTask).not.toHaveBeenCalled()
   })
 
   it('TC-TOOL-012: userB 对 userA 的任务 update/delete/pause/resume/detail 一律"任务不存在"且零修改', async () => {
@@ -978,6 +1002,8 @@ describe('TC-TOOL 单任务工具改造', () => {
     expect(mockDeleteExecutionsByTask).not.toHaveBeenCalled()
     expect(mockUnregisterTask).not.toHaveBeenCalled()
     expect(mockRegisterTask).not.toHaveBeenCalled()
+    // 恢复路径若误放行会重建执行记录 → 一并断言为零
+    expect(mockCreateExecution).not.toHaveBeenCalled()
   })
 
   it('get_scheduled_task_detail 执行日志带 result 摘要（截断 80 字）', async () => {
