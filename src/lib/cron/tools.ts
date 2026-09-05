@@ -796,9 +796,10 @@ function createTaskCore(userId: string, args: Record<string, any>): CreateCoreRe
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    logger.logSystem('定时任务创建失败', {
+    logger.logSystem('cron.task_created', {
       userId,
       taskName,
+      success: false,
       error: message,
     })
     return { success: false, message }
@@ -1097,7 +1098,7 @@ function pauseTaskCore(task: CronTask): PauseResumeCoreResult {
   // 注销引擎缓存，确保缓冲中的执行记录一并移除
   getCronEngine().unregisterTask(task.id)
 
-  logger.logSystem('定时任务已暂停', {
+  logger.logSystem('cron.task_paused', {
     userId: task.userId,
     taskId: task.id,
     taskName: task.name,
@@ -1141,7 +1142,7 @@ function resumeTaskCore(task: CronTask): PauseResumeCoreResult {
     const resumedTask = { ...task, ...updates } as CronTask
     createFirstExecution(resumedTask, parsedToScheduleConfig(parsedScheduleFromTask(resumedTask)))
 
-    logger.logSystem('定时任务已恢复', {
+    logger.logSystem('cron.task_resumed', {
       userId: task.userId,
       taskId: task.id,
       taskName: task.name,
