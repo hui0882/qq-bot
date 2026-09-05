@@ -24,6 +24,8 @@ post-dev-tester 是**黑盒测试 agent**：它不阅读任何源代码，只知
 
 - 派发任务时，主 Agent 必须把**需求、测试场景、模拟消息、预期结果、日志验证方式**全部写进派发 prompt（模板见「启动子 Agent 示例」）
 - post-dev-tester 只做两件事：跑 `scripts/send-test-message.sh` 脚本 + 查 `data/logs/` 日志，然后出具测试报告
+- **环境准备与恢复是主 Agent 的职责**：派发前主 Agent 必须确保服务已运行最新代码、WS 已连接、AI 链路可用、测试所需环境（如特定测试用户的配置）已就绪；测试结束后由主 Agent 恢复环境。派发 prompt 中**不得包含**要求测试 agent 调用业务 API、查询数据库、查看/修改配置、启停服务、探测网关的内容——这些一律由主 Agent 完成
+- **约束仲裁**：派发要求与测试 agent 配置文件（`.zcode/agents/post-dev-tester.md`）的禁止条款冲突时，以配置文件为准，测试 agent 在报告中说明冲突即可
 - 与 log-reader 的边界：post-dev-tester 只看与本次测试相关的日志并出报告；log-reader 负责一般性的日志读取分析
 
 ### 需求规模分级（主 Agent 自判）
