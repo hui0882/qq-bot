@@ -25,6 +25,7 @@ import { normalizeScheduleAtSeconds } from './units'
 import { executeTask } from './executor'
 import { db } from '../../db'
 import { logger } from '../../logger'
+import { repairCronTasks } from '../repair'
 
 // ============ 默认配置 ============
 
@@ -95,6 +96,18 @@ export class CronEngine {
     })
 
     try {
+      // 0. 启动数据修复（幂等：类型反推 / 终态补标）；失败不阻塞启动
+      try {
+        const fixed = repairCronTasks()
+        if (fixed > 0) {
+          logger.logSystem('CronEngine: repair_done', { fixed })
+        }
+      } catch (err) {
+        logger.logSystem('cron.repair_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+
       // 1. 加载任务
       this.loadTasks()
 
