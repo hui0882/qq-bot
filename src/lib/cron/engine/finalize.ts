@@ -48,11 +48,19 @@ export async function finalizeExecution(
 ): Promise<void> {
   const isFailed = result.status !== 'success'
 
-  // 1. 写执行记录终态
-  if (!isFailed) {
-    markSuccess(exec.id, result.result || '', result.duration)
-  } else {
-    markFailed(exec.id, result.error || '未知错误', result.attempts)
+  // 1. 写执行记录终态（仅 running 记录可写；changes=0 说明终态已被其他实例改写，保留原状）
+  const terminalWritten = !isFailed
+    ? markSuccess(exec.id, result.result || '', result.duration)
+    : markFailed(exec.id, result.error || '未知错误', result.attempts)
+
+  if (!terminalWritten) {
+    logger.logSystem('cron.finalize_status_conflict', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      expected: 'running',
+      outcome: isFailed ? 'failed' : 'success',
+    })
   }
 
   // 2. 同步回 cron_tasks：last_run_* + run_count+1

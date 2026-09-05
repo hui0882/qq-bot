@@ -339,6 +339,22 @@ describe('finalizeExecution - 失败路径', () => {
 // ---------------------------------------------------------------------------
 
 describe('finalizeExecution - 边界场景', () => {
+  it('TC-ENGINE-011: markSuccess 不覆盖非 running 终态（cancelled 保持原状 + 冲突日志）', async () => {
+    const taskId = createCronTask('* * * * *')
+    const { exec, task } = createRunningExec(taskId)
+
+    // 执行记录在执行期间被外部置为 cancelled（如其他实例恢复流程/人工处理）
+    db.prepare("UPDATE task_executions SET status = 'cancelled' WHERE id = ?").run(exec.id)
+
+    await finalizeExecution(task, exec, successResult())
+
+    // 终态不被无条件覆盖
+    const afterExec = getExecution(exec.id)!
+    expect(afterExec.status).toBe('cancelled')
+    // 记录冲突日志便于排查
+    expect(logCalls('cron.finalize_status_conflict').length).toBe(1)
+  })
+
   it('任务在执行中被删除 → 只写执行记录，不调度下一条、不通知（taskDeleted 日志）', async () => {
     const taskId = createCronTask('* * * * *')
     const { exec, task } = createRunningExec(taskId)

@@ -3,22 +3,32 @@
  *
  * 新架构的主引擎类，整合预取缓冲、CAS 抢占、执行处理、宕机恢复。
  *
- * 主循环：
- * 1. peek 查看堆顶 Execution
- * 2. 如果 scheduledAt > now，sleep 等待
- * 3. CAS 抢占 pending → running
- * 4. 执行 Execution
- * 5. 执行完成后，计算该 Task 的下一条 Execution 入堆补充
+ * 主循环（每次 tick）：
+ * 1. 巡检 DB 中"无主 pending"并推入堆（finalize 续期记录的兜底入堆通道）
+ * 2. peek 查看堆顶 Execution
+ * 3. 如果 scheduledAt > now，sleep 等待
+ * 4. 弹出堆顶，以 DB 复查任务仍存在且可调度（已删除/终态 → 取消记录并跳过）
+ * 5. CAS 抢占 pending → running
+ * 6. 执行 Execution
+ * 7. 执行完成后（finalize 已把续期 Execution 写入 DB），把该任务的下一条
+ *    pending 主动入堆补充
  */
 
-import type { Task, TaskExecution, EngineConfig, EngineStatus, MissedPolicy } from './types'
+import type { Task, TaskExecution, EngineConfig, EngineStatus, ExecutionResult } from './types'
 import { PreFetchBuffer } from './buffer'
 import {
   casRunning,
-  scheduleNextExecution,
   findPendingByTask,
+  markCancelled,
 } from './processor'
-import { recover, fillBuffer, pushTaskToBuffer } from './recovery'
+import {
+  recover,
+  fillBuffer,
+  pushTaskToBuffer,
+  pushOrphanPendingExecutions,
+  isTaskActiveInDb,
+  computeRecoveryGraceMs,
+} from './recovery'
 import { finalizeExecution } from './finalize'
 import { rowToEngineTask } from './row-to-task'
 import { normalizeScheduleAtSeconds } from './units'
@@ -70,6 +80,8 @@ export class CronEngine {
   constructor(config?: EngineConfig) {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.buffer = new PreFetchBuffer(this.config.bufferSize)
+    // 记录实例创建与 pid：多个 Next.js bundle 各自 new 引擎时便于排查多实例问题
+    logger.logSystem('CronEngine: instance_created', { pid: process.pid })
   }
 
   // ============ 启动/停止 ============
@@ -88,8 +100,16 @@ export class CronEngine {
       return
     }
 
+    // 进程级去重：同进程已有其他引擎实例在主循环中时不重复启动（P1-C）
+    const started = globalForEngineStart.__napcatCronEngineStarted
+    if (started && started.pid === process.pid && started.instance !== this && started.instance.running) {
+      logger.logSystem('CronEngine: start_skipped_another_instance_running', { pid: process.pid })
+      return
+    }
+
     this.running = true
     logger.logSystem('CronEngine: starting', {
+      pid: process.pid,
       bufferSize: this.config.bufferSize,
       tickInterval: this.config.tickInterval,
       maxConcurrent: this.config.maxConcurrent,
@@ -111,13 +131,17 @@ export class CronEngine {
       // 1. 加载任务
       this.loadTasks()
 
-      // 2. 宕机恢复
+      // 2. 宕机恢复（宽限窗口 = max(30s, tickInterval*3)；running 判死窗口 = executionTimeout）
       const enabledTasks = this.getEnabledTasks()
-      const recoveryResult = recover(this.buffer, enabledTasks, this.config.missedPolicy)
+      const recoveryResult = recover(this.buffer, enabledTasks, this.config.missedPolicy, {
+        graceMs: computeRecoveryGraceMs(this.config.tickInterval),
+        runningTimeoutMs: this.config.executionTimeout,
+      })
 
       logger.logSystem('CronEngine: recovery_done', {
         recoveredRunning: recoveryResult.recoveredRunning,
         handledMissed: recoveryResult.handledMissed,
+        graceKept: recoveryResult.graceKept,
         buffered: recoveryResult.buffered,
       })
 
@@ -127,6 +151,9 @@ export class CronEngine {
           logger.logSystem('CronEngine: tick_error', { error: String(err) })
         })
       }, this.config.tickInterval)
+
+      // 启动成功后登记（供同进程其他实例的 start 去重判断）
+      globalForEngineStart.__napcatCronEngineStarted = { pid: process.pid, instance: this }
 
       logger.logSystem('CronEngine: started')
     } catch (err) {
@@ -160,18 +187,26 @@ export class CronEngine {
   /**
    * 单次 Tick
    *
-   * 1. 查看堆顶 Execution
-   * 2. 如果已到执行时间，CAS 抢占并执行
-   * 3. 执行完成后补充缓冲
+   * 1. 巡检 DB 中未入堆的"无主 pending"并推入堆
+   * 2. 查看堆顶 Execution，已到执行时间则弹出
+   * 3. 以 DB 复查任务仍存在且可调度（已删除/终态 → 取消记录并跳过）
+   * 4. CAS 抢占 pending → running 后异步执行
+   * 5. 执行完成后（finalize 内部）把该任务下一条 pending 主动入堆
    */
   private async tick(): Promise<void> {
     if (!this.running) return
+
+    // P0-1 放大器修复：周期性巡检 DB 中的"无主 pending"并推入堆。
+    // 旧逻辑只在缓冲为空时 refill——长驻实例堆顶是远期任务时，
+    // finalize 续期写入 DB 的下一条 pending 永远不会入堆，
+    // 导致 interval/cron 任务只执行一次。
+    this.sweepOrphanPendings()
 
     const now = Date.now()
     const exec = this.buffer.peek()
 
     if (!exec) {
-      // 缓冲为空，尝试填充
+      // 缓冲为空，尝试填充（为没有任何 pending 的任务创建 Execution）
       this.refillBuffer()
       return
     }
@@ -198,6 +233,19 @@ export class CronEngine {
     // 弹出堆顶
     const nextExec = this.buffer.pop()
     if (!nextExec) return
+
+    // P1-B：执行前以 DB 复查任务仍存在且可调度（内存缓存可能过期）。
+    // 已删除/禁用/终态的任务不再执行，直接取消其执行记录，堵住"已删任务复活"通道。
+    if (!isTaskActiveInDb(nextExec.taskId)) {
+      markCancelled(nextExec.id)
+      logger.logSystem('CronEngine: execution_skipped_task_gone', {
+        executionId: nextExec.id,
+        taskId: nextExec.taskId,
+        taskName: nextExec.taskName,
+        scheduledAt: nextExec.scheduledAt,
+      })
+      return
+    }
 
     // CAS 抢占
     if (!casRunning(nextExec.id, now)) {
@@ -276,6 +324,52 @@ export class CronEngine {
         },
         this.config.maxRetries,
       )
+    } finally {
+      // P0-1 核心修复：finalize 的 scheduleNextExecution 已把续期 Execution 写入 DB，
+      // 但不会自动进引擎堆。此处把该任务的下一条 pending 主动入堆，
+      // interval/cron 任务才能连续触发（无下一条时为 no-op）。
+      this.pushNextPendingToBuffer(exec.taskId)
+    }
+  }
+
+  /**
+   * 把任务的下一条 pending Execution 主动入堆（finalize 后调用，P0-1）
+   *
+   * 与 pushTaskToBuffer 的差异：finalize 刚写入的续期记录必然存在且任务刚被
+   * finalize 复查过，此处只做"取最早 pending → 入堆"两步；
+   * 去重交给 buffer.hasTask/push，缓冲满时留给 tick 的周期巡检兜底。
+   *
+   * @param taskId - 任务 ID
+   */
+  private pushNextPendingToBuffer(taskId: string): void {
+    if (!this.running) return
+    if (this.buffer.isFull || this.buffer.hasTask(taskId)) return
+
+    const pending = findPendingByTask(taskId)
+    if (pending && this.buffer.push(pending)) {
+      logger.logSystem('CronEngine: next_execution_buffered', {
+        taskId,
+        executionId: pending.id,
+        scheduledAt: pending.scheduledAt,
+      })
+    }
+  }
+
+  /**
+   * 周期巡检 DB 中未入堆的 pending 并推入缓冲（P0-1 放大器修复）
+   *
+   * 每次 tick 执行（缓冲已满时跳过查询）；推入逻辑与去重、容量上限
+   * 见 recovery.pushOrphanPendingExecutions。
+   */
+  private sweepOrphanPendings(): void {
+    if (this.buffer.isFull) return
+
+    const pushed = pushOrphanPendingExecutions(this.buffer)
+    if (pushed > 0) {
+      logger.logSystem('CronEngine: orphan_pending_pushed', {
+        count: pushed,
+        buffered: this.buffer.size,
+      })
     }
   }
 
@@ -419,6 +513,16 @@ export class CronEngine {
 // ============ 单例 ============
 
 const globalForEngine = globalThis as unknown as { __napcatCronEngine?: CronEngine }
+
+/**
+ * 进程级引擎启动登记（P1-C）
+ *
+ * getCronEngine 单例已保证多 bundle 共享实例；此登记兜底"绕过单例直接 new
+ * CronEngine 并 start"的场景，保证同一进程内只有一个实例进入主循环。
+ */
+const globalForEngineStart = globalThis as unknown as {
+  __napcatCronEngineStarted?: { pid: number; instance: CronEngine }
+}
 
 /**
  * 获取引擎单例

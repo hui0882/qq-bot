@@ -101,13 +101,17 @@ function makePendingRow(overrides: Record<string, unknown> = {}): Record<string,
   }
 }
 
+/** 任务活跃行（isTaskActiveInDb 返回：enabled=1 且无终态，TC-ENGINE-012 入堆/执行前 DB 复查） */
+const ACTIVE_TASK_ROW = { enabled: 1, status: '' }
+
 /**
- * 队列一次"无 pending → 创建 → 读回"流程：
- * 第 1 次 get（findPendingByTask）返回 undefined，
- * 第 2 次 get（getExecutionById）返回构造的执行行。
+ * 队列一次"活跃复查 → 无 pending → 创建 → 读回"流程：
+ * 第 1 次 get（isTaskActiveInDb）返回活跃行，
+ * 第 2 次 get（findPendingByTask）返回 undefined，
+ * 第 3 次 get（getExecutionById）返回构造的执行行。
  */
 function queueCreateFlow(row: Record<string, unknown>): void {
-  mockGet.mockReturnValueOnce(undefined).mockReturnValueOnce(row)
+  mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW).mockReturnValueOnce(undefined).mockReturnValueOnce(row)
 }
 
 // 全局 db mock 默认行为：
@@ -317,6 +321,7 @@ describe('CronEngine - registerTask 注册即入队（回归）', () => {
   it('引擎运行中注册任务后直接复用已有 pending Execution 入堆（不新建）', () => {
     engine.start()
     const pendingRow = makePendingRow({ scheduled_at: Date.now() + 5_000 })
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // isTaskActiveInDb：任务活跃
     mockGet.mockReturnValueOnce(pendingRow) // findPendingByTask
 
     engine.registerTask(makeTask())
@@ -348,10 +353,12 @@ describe('CronEngine - registerTask 注册即入队（回归）', () => {
 
   it('重新注册（更新）时先移除缓冲中旧记录再入队新记录', () => {
     engine.start()
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
     mockGet.mockReturnValueOnce(makePendingRow({ id: 'old-exec', scheduled_at: Date.now() + 60_000 }))
     engine.registerTask(makeTask({ name: 'v1' }))
     expect(engine.getBufferedExecutions()).toHaveLength(1)
 
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
     mockGet.mockReturnValueOnce(makePendingRow({ id: 'new-exec', scheduled_at: Date.now() + 5_000 }))
     engine.registerTask(makeTask({ name: 'v2' }))
 
@@ -547,6 +554,7 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     expect(engine.enqueuePendingExecution('task-due')).toBe(true)
 
     mockRun.mockReturnValue({ changes: 1 }) // casRunning 抢占成功
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // pop 后执行前 DB 复查：任务活跃
     await tickOnce(engine)
 
     // CAS 抢占 SQL（pending → running）已执行
@@ -576,6 +584,11 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     // 执行器永不返回，模拟长任务占满并发
     vi.mocked(executeTask).mockImplementation(() => new Promise(() => {}))
     mockRun.mockReturnValue({ changes: 1 })
+    // 每次 pop 后执行前 DB 复查：4 次 tick 各 1 次（任务均活跃）
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
+      .mockReturnValueOnce(ACTIVE_TASK_ROW)
+      .mockReturnValueOnce(ACTIVE_TASK_ROW)
+      .mockReturnValueOnce(ACTIVE_TASK_ROW)
 
     await tickOnce(engine)
     await tickOnce(engine)
@@ -599,15 +612,13 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     const rows = [makeTaskRow({ id: 'task-a', schedule_cron: '0 8 * * *', schedule_raw: '0 8 * * *' }), makeTaskRow({ id: 'task-b', schedule_cron: '0 9 * * *', schedule_raw: '0 9 * * *' })]
     // 启动流程 all() 顺序：repair → loadTasks → findRunning → findMissed
     mockAll.mockReturnValueOnce(rows as any).mockReturnValueOnce(rows as any).mockReturnValueOnce([]).mockReturnValueOnce([])
-    // 启动期 fillBuffer（A/B 各 2 次 get：无 pending + 无读回）→ 不入堆，缓冲保持为空
-    mockGet.mockReturnValueOnce(undefined).mockReturnValueOnce(undefined)
-      .mockReturnValueOnce(undefined).mockReturnValueOnce(undefined)
+    // 启动期 fillBuffer：DB 活跃复查不通过（get 默认 undefined → 任务视为不存在）→ 不入堆，缓冲保持为空
     engine.start()
     expect(engine.getBufferedExecutions()).toHaveLength(0)
     const runsBefore = mockRun.mock.calls.length
 
-    // tick 触发 refill：task-a 走"无 pending → 创建 → 读回"入堆
-    mockGet.mockReturnValueOnce(undefined).mockReturnValueOnce(
+    // tick 触发 refill：task-a 走"活跃复查 → 无 pending → 创建 → 读回"入堆
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW).mockReturnValueOnce(undefined).mockReturnValueOnce(
       makePendingRow({ id: 'exec-a', task_id: 'task-a', scheduled_at: Date.now() + 300_000 }),
     )
     await tickOnce(engine)
@@ -628,6 +639,7 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     expect(engine.enqueuePendingExecution('task-raced')).toBe(true)
 
     mockRun.mockReturnValue({ changes: 0 }) // CAS 抢占失败（已被其他进程抢占）
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // pop 后执行前 DB 复查：任务活跃
     await tickOnce(engine)
 
     // 不执行、不收尾，弹出后也不重新入堆
@@ -637,6 +649,64 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     expect(engine.getStatus().runningCount).toBe(0)
     const { logger } = await import('../../logger')
     expect(logger.logSystem).toHaveBeenCalledWith('CronEngine: cas_failed', expect.objectContaining({ executionId: 'exec-raced' }))
+  })
+
+  it('TC-ENGINE-008: 续期 Execution 在 finalize 后入堆，interval 任务连续 3 个周期都能触发', async () => {
+    engine = new CronEngine({ maxConcurrent: 1 })
+    engine.start()
+
+    mockRun.mockReturnValue({ changes: 1 }) // CAS 抢占成功
+    vi.mocked(executeTask).mockResolvedValue({ status: 'success', result: 'ok', duration: 1, attempts: 1 })
+
+    const tid = 'task-cycle'
+    const base = Date.now()
+    // 周期 1：到期执行入堆 → 执行前预检查 → resolveTask 读回任务定义 → finalize 后 re-push 读到周期 2 的 pending
+    mockGet.mockReturnValueOnce(makePendingRow({ id: 'exec-c1', task_id: tid, scheduled_at: base - 1000 }))
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // executeExecution 执行前 DB 复查
+    mockGet.mockReturnValueOnce(makeTaskRow({ id: tid })) // resolveTask 读回任务定义
+    mockGet.mockReturnValueOnce(makePendingRow({ id: 'exec-c2', task_id: tid, scheduled_at: base - 500 }))
+    expect(engine.enqueuePendingExecution(tid)).toBe(true)
+
+    await tickOnce(engine)
+    await vi.waitFor(() => expect(engine.getBufferedExecutions().some(e => e.id === 'exec-c2')).toBe(true))
+
+    // 周期 2
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
+    mockGet.mockReturnValueOnce(makeTaskRow({ id: tid }))
+    mockGet.mockReturnValueOnce(makePendingRow({ id: 'exec-c3', task_id: tid, scheduled_at: base - 250 }))
+    await tickOnce(engine)
+    await vi.waitFor(() => expect(engine.getBufferedExecutions().some(e => e.id === 'exec-c3')).toBe(true))
+
+    // 周期 3（re-push 无下一条 → 默认 undefined）
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
+    mockGet.mockReturnValueOnce(makeTaskRow({ id: tid }))
+    await tickOnce(engine)
+    await vi.waitFor(() => expect(engine.getStatus().runningCount).toBe(0))
+
+    expect(executeTask).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(executeTask).mock.calls.map(c => (c[0] as { id: string }).id))
+      .toEqual(['exec-c1', 'exec-c2', 'exec-c3'])
+  })
+
+  it('TC-ENGINE-012: executeExecution 对已删除任务（DB 无行）跳过执行并 markCancelled', async () => {
+    engine = new CronEngine()
+    engine.start()
+
+    mockGet.mockReturnValueOnce(makePendingRow({ id: 'exec-gone', task_id: 'task-gone', scheduled_at: Date.now() - 1000 }))
+    expect(engine.enqueuePendingExecution('task-gone')).toBe(true)
+
+    await tickOnce(engine)
+    await vi.waitFor(() => expect(engine.getStatus().runningCount).toBe(0))
+
+    // 不执行、不收尾；执行记录被置为 cancelled
+    expect(executeTask).not.toHaveBeenCalled()
+    expect(finalizeExecution).not.toHaveBeenCalled()
+    expect(mockPrepare.mock.calls.some(([sql]) => String(sql).includes("status = 'cancelled'"))).toBe(true)
+    const { logger } = await import('../../logger')
+    expect(logger.logSystem).toHaveBeenCalledWith(
+      'CronEngine: execution_skipped_task_gone',
+      expect.objectContaining({ executionId: 'exec-gone' }),
+    )
   })
 
   it('TC-ENGINE-006: 单个执行抛异常 → 记日志走失败收尾，主循环不受影响', async () => {
@@ -653,6 +723,7 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
       .mockResolvedValueOnce({ status: 'success', result: 'ok', duration: 1, attempts: 1 })
     mockRun.mockReturnValue({ changes: 1 })
 
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // 第 1 次 pop 后执行前 DB 复查：任务活跃
     await tickOnce(engine)
     // 异步异常落地：走失败收尾而非击穿主循环
     await vi.waitFor(() => expect(finalizeExecution).toHaveBeenCalledTimes(1))
@@ -661,6 +732,7 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     expect(logger.logSystem).toHaveBeenCalledWith('CronEngine: execution_error', expect.objectContaining({ error: 'boom' }))
 
     // 主循环不受影响：下一条执行照常触发
+    mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW) // 第 2 次 pop 后执行前 DB 复查：任务活跃
     await tickOnce(engine)
     expect(executeTask).toHaveBeenCalledTimes(2)
     expect(vi.mocked(executeTask).mock.calls[1][0].id).toBe('exec-next')

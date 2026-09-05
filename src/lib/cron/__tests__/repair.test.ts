@@ -62,7 +62,9 @@ function insertSuccessExecution(taskId: string): void {
     taskId,
     userId: row.user_id,
     scheduledAt: Date.now() - 60_000,
-    status: 'pending',
+    // markSuccess 仅允许 running → success（终态保护，TC-ENGINE-011），
+    // 故以 running 状态创建模拟一条真实执行中的记录
+    status: 'running',
     scheduleType: 'oneTime',
     taskName: row.name,
     prompt: row.prompt,
