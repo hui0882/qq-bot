@@ -67,7 +67,8 @@ vi.mock('../../logger', () => ({
 
 describe('CRON_TOOLS', () => {
   it('应该定义 create_scheduled_task 工具', () => {
-    expect(CRON_TOOLS.length).toBe(7)
+    // 7 个单任务工具 + 4 个批量工具
+    expect(CRON_TOOLS.length).toBe(11)
     expect(CRON_TOOLS[0].function.name).toBe('create_scheduled_task')
   })
 
