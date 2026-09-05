@@ -26,6 +26,7 @@ interface CronTaskRow {
   tools: string | null
   output_format: string
   enabled: number
+  status: string | null
   next_run_at: number | null
   last_run_at: number | null
   last_run_status: string | null
@@ -67,6 +68,7 @@ function rowToTask(row: CronTaskRow): CronTask {
     tools: row.tools ? JSON.parse(row.tools) : undefined,
     outputFormat: (row.output_format as OutputFormat) || 'text',
     enabled: row.enabled === 1,
+    status: (row.status as 'completed' | 'expired') || undefined,
     nextRunAt: row.next_run_at || undefined,
     lastRunAt: row.last_run_at || undefined,
     lastRunStatus: (row.last_run_status as TaskStatus) || undefined,
@@ -172,6 +174,7 @@ const MIGRATION_COLUMNS: Array<{ name: string; ddl: string }> = [
   { name: 'run_count', ddl: 'INTEGER DEFAULT 0' },
   { name: 'silent', ddl: 'INTEGER DEFAULT 0' },
   { name: 'retry_count', ddl: 'INTEGER DEFAULT 0' },
+  { name: 'status', ddl: 'TEXT' },
 ]
 
 /**
@@ -310,6 +313,11 @@ export function updateTask(id: string, updates: Partial<CronTask>): void {
     fields.push('enabled = ?')
     values.push(updates.enabled ? 1 : 0)
   }
+  if (updates.status !== undefined) {
+    // status 语义：'completed'/'expired' 写入终态；null 清空（重新激活）
+    fields.push('status = ?')
+    values.push(updates.status)
+  }
   if (updates.endTime !== undefined) {
     fields.push('end_time = ?')
     values.push(updates.endTime || null)
@@ -442,11 +450,19 @@ export function addTaskLog(log: Omit<CronLog, 'id'>): void {
 
 /**
  * 获取任务日志
+ *
+ * 新架构：改读 task_executions（cron_logs 已停止写入，仅保留历史数据）。
+ * 保持返回 CronLog[] 形状，executed_at 取 completed_at ?? started_at ?? created_at。
  */
 export function getTaskLogs(taskId: string, limit: number = 20): CronLog[] {
-  const rows = db.prepare(
-    'SELECT * FROM cron_logs WHERE task_id = ? ORDER BY executed_at DESC LIMIT ?'
-  ).all(taskId, limit) as CronLogRow[]
+  const rows = db.prepare(`
+    SELECT id, task_id, user_id, status, result, error, duration, attempts,
+           COALESCE(completed_at, started_at, created_at) AS executed_at
+    FROM task_executions
+    WHERE task_id = ?
+    ORDER BY executed_at DESC
+    LIMIT ?
+  `).all(taskId, limit) as CronLogRow[]
 
   return rows.map(rowToLog)
 }
