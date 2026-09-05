@@ -263,9 +263,21 @@ export function getAllTasks(): CronTask[] {
 }
 
 /**
+ * 任务更新参数
+ *
+ * 三态字段语义（区别于 CronTask 上的可选字段）：
+ * - status: 'completed' | 'expired' 写入终态；null 清空（重新激活）；undefined 不动
+ * - nextRunAt: number 写入；null 清空（无下次执行）；undefined 不动
+ */
+export interface UpdateTaskParams extends Partial<Omit<CronTask, 'status' | 'nextRunAt'>> {
+  status?: 'completed' | 'expired' | null
+  nextRunAt?: number | null
+}
+
+/**
  * 更新任务
  */
-export function updateTask(id: string, updates: Partial<CronTask>): void {
+export function updateTask(id: string, updates: UpdateTaskParams): void {
   const fields: string[] = []
   const values: (string | number | null)[] = []
 

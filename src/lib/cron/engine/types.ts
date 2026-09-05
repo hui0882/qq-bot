@@ -225,4 +225,6 @@ export interface ExecutionResult {
   duration: number
   /** 尝试次数 */
   attempts: number
+  /** 限流标记：LLM 调用重试耗尽且最后错误为 429 时为 true，用于失败通知的友好文案 */
+  rateLimited?: boolean
 }

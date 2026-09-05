@@ -15,15 +15,14 @@ import type { Task, TaskExecution, EngineConfig, EngineStatus, MissedPolicy } fr
 import { PreFetchBuffer } from './buffer'
 import {
   casRunning,
-  markSuccess,
-  markFailed,
   scheduleNextExecution,
-  getExecution,
   findPendingByTask,
 } from './processor'
 import { recover, fillBuffer, pushTaskToBuffer } from './recovery'
+import { finalizeExecution } from './finalize'
+import { rowToEngineTask } from './row-to-task'
 import { normalizeScheduleAtSeconds } from './units'
-import { executeTask as executeLegacyTask } from './executor'
+import { executeTask } from './executor'
 import { db } from '../../db'
 import { logger } from '../../logger'
 
@@ -211,8 +210,6 @@ export class CronEngine {
 
     execPromise.finally(() => {
       this.executing.delete(nextExec.id)
-      // 执行完成后补充缓冲
-      this.refillAfterExecution(nextExec)
     })
   }
 
@@ -221,59 +218,77 @@ export class CronEngine {
   /**
    * 执行 Execution
    *
-   * 调用 executor 执行 TaskExecution，然后更新执行状态。
+   * 流程：
+   * 1. 执行开始前打 cron.execution_fired 日志
+   * 2. 执行器执行（LLM 重试已收口在 callLLM）
+   * 3. finalizeExecution 统一收尾（写执行记录终态、同步 cron_tasks、
+   *    补下一条调度、终态判定、失败告知）
    *
    * @param exec - 要执行的 Execution
    */
   private async executeExecution(exec: TaskExecution): Promise<void> {
-    const startTime = Date.now()
+    const firedAt = Date.now()
+    logger.logSystem('cron.execution_fired', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      scheduledAt: exec.scheduledAt,
+      firedAt,
+    })
 
     try {
-      // 直接执行 TaskExecution
-      const result = await executeLegacyTask(exec)
-
-      const duration = Date.now() - startTime
-
-      if (result.status === 'success') {
-        markSuccess(exec.id, result.result || '', duration)
-        logger.logSystem('CronEngine: execution_success', {
-          executionId: exec.id,
-          taskId: exec.taskId,
-          taskName: exec.taskName,
-          duration,
-        })
-      } else {
-        markFailed(exec.id, result.error || '未知错误', result.attempts)
-        logger.logSystem('CronEngine: execution_failed', {
-          executionId: exec.id,
-          taskId: exec.taskId,
-          taskName: exec.taskName,
-          error: result.error,
-        })
-      }
+      const result = await executeTask(exec)
+      await finalizeExecution(
+        this.resolveTask(exec),
+        exec,
+        result,
+        this.config.maxRetries,
+      )
     } catch (err) {
+      // 执行器抛异常（正常路径 executeTask 内部已捕获；此处兜底）
       const errorMessage = err instanceof Error ? err.message : String(err)
-      markFailed(exec.id, errorMessage, 1)
       logger.logSystem('CronEngine: execution_error', {
         executionId: exec.id,
         taskId: exec.taskId,
         error: errorMessage,
       })
+      await finalizeExecution(
+        this.resolveTask(exec),
+        exec,
+        {
+          status: 'failed',
+          error: errorMessage,
+          duration: Date.now() - firedAt,
+          attempts: 1,
+        },
+        this.config.maxRetries,
+      )
     }
   }
 
-  // ============ 缓冲管理 ============
-
   /**
-   * 执行完成后补充缓冲
-   *
-   * 计算该 Task 的下一条 Execution 并推入缓冲。
+   * 解析任务定义：优先内存缓存，缓存缺失时从 DB 读取；
+   * 都不存在时返回由 exec 快照构造的占位任务（finalize 会重读 DB 并处理删除场景）
    */
-  private refillAfterExecution(exec: TaskExecution): void {
-    const task = this.tasks.get(exec.taskId)
-    if (!task || !task.enabled) return
+  private resolveTask(exec: TaskExecution): Task {
+    const cached = this.tasks.get(exec.taskId)
+    if (cached) return cached
 
-    scheduleNextExecution(task, exec, this.config.maxRetries)
+    const row = db.prepare('SELECT * FROM cron_tasks WHERE id = ?').get(exec.taskId)
+    if (row) return rowToEngineTask(row as Parameters<typeof rowToEngineTask>[0])
+
+    return {
+      id: exec.taskId,
+      userId: exec.userId,
+      name: exec.taskName,
+      schedule: { type: exec.scheduleType },
+      scheduleRaw: '',
+      prompt: exec.prompt,
+      outputFormat: exec.outputFormat,
+      enabled: true,
+      createdAt: exec.createdAt,
+      updatedAt: exec.createdAt,
+    }
   }
 
   /**
@@ -301,95 +316,15 @@ export class CronEngine {
   private loadTasks(): void {
     const rows = db.prepare(`
       SELECT * FROM cron_tasks WHERE enabled = 1
-    `).all() as Array<{
-      id: string
-      user_id: string
-      name: string
-      description: string | null
-      schedule_raw: string
-      schedule_type: string
-      schedule_cron: string | null
-      schedule_interval: number | null
-      schedule_at: number | null
-      end_time: number | null
-      prompt: string
-      tools: string | null
-      output_format: string
-      enabled: number
-      created_at: number
-      updated_at: number
-    }>
+    `).all() as Array<Parameters<typeof rowToEngineTask>[0]>
 
     this.tasks.clear()
     for (const row of rows) {
-      const task = this.rowToTask(row)
+      const task = rowToEngineTask(row)
       this.tasks.set(task.id, task)
     }
 
     logger.logSystem('CronEngine: tasks_loaded', { count: this.tasks.size })
-  }
-
-  /**
-   * 数据库行转 Task
-   */
-  private rowToTask(row: {
-    id: string
-    user_id: string
-    name: string
-    description: string | null
-    schedule_raw: string
-    schedule_type: string
-    schedule_cron: string | null
-    schedule_interval: number | null
-    schedule_at: number | null
-    end_time: number | null
-    prompt: string
-    tools: string | null
-    output_format: string
-    enabled: number
-    created_at: number
-    updated_at: number
-  }): Task {
-    // 构建 ScheduleConfig
-    let schedule: import('./types').ScheduleConfig
-
-    switch (row.schedule_type) {
-      case 'at':
-        schedule = {
-          type: 'oneTime',
-          at: normalizeScheduleAtSeconds(row.schedule_at),
-        }
-        break
-      case 'every':
-        schedule = {
-          type: 'interval',
-          interval: row.schedule_interval || undefined,
-        }
-        break
-      case 'cron':
-      default:
-        schedule = {
-          type: 'cron',
-          expression: row.schedule_cron || row.schedule_raw,
-        }
-        break
-    }
-
-    return {
-      id: row.id,
-      userId: row.user_id,
-      name: row.name,
-      description: row.description || undefined,
-      schedule,
-      scheduleRaw: row.schedule_raw,
-      prompt: row.prompt,
-      tools: row.tools ? JSON.parse(row.tools) : undefined,
-      outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-      enabled: row.enabled === 1,
-      endTime: row.end_time || undefined,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }
   }
 
   /**
