@@ -5,6 +5,7 @@ import { callLLM } from './llm-client'
 import { getUserAIConfig } from '@/lib/db/queries/ai'
 import { buildSystemPrompt } from './prompt'
 import { PROMPT_TOOLS, executeToolCall } from './tools'
+import { CRON_SYSTEM_PROMPT } from '@/lib/cron/tools'
 import { SCHOOL_TOOLS } from '@/lib/school/tools'
 import { logger } from '@/lib/logger'
 import { memoryManager } from '@/lib/memory'
@@ -44,10 +45,12 @@ export async function processAIMessage(
     ? { role: 'system' as const, content: config.customSystemPrompt }
     : buildSystemPrompt(replyType, globalConfig.systemPrompt)
 
-  // 注入当前系统时间到 system prompt
+  // 注入当前系统时间到 system prompt（保持 [系统时间] 在最前、定时任务规则在其后）
   const systemPrompt = {
     ...basePrompt,
-    content: basePrompt.content + `\n\n[系统时间: ${new Date().toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}]`,
+    content: basePrompt.content
+      + `\n\n[系统时间: ${new Date().toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}]`
+      + `\n\n${CRON_SYSTEM_PROMPT}`,
   }
 
   // 4. 使用 Memory Manager 构建上下文
@@ -190,6 +193,19 @@ export async function processAIMessage(
   }
 
   return response
+}
+
+/**
+ * AI 最终失败时的用户友好文案（spec 5.5）
+ *
+ * rateLimited（429 重试耗尽）→ 限流提示；其他最终错误 → 服务暂不可用提示。
+ * 纯函数便于单测（TC-CHAT-001/002）；原始错误仅记日志，不透出给用户。
+ */
+export function friendlyAIErrorMessage(response: { error?: string; rateLimited?: boolean }): string {
+  if (response.rateLimited) {
+    return '当前使用人数较多，请稍后再试'
+  }
+  return 'AI 服务暂时不可用，请稍后再试'
 }
 
 /**

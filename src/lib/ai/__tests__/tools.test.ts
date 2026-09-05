@@ -12,8 +12,9 @@ const { mockExecuteCronToolCall } = vi.hoisted(() => ({
   mockExecuteCronToolCall: vi.fn(),
 }))
 
-// Mock 定时任务工具模块（executeToolCall 中动态导入）
+// Mock 定时任务工具模块（CRON_TOOLS 为静态导入，executeCronToolCall 为动态导入）
 vi.mock('@/lib/cron/tools', () => ({
+  CRON_TOOLS: [],
   executeCronToolCall: mockExecuteCronToolCall,
 }))
 

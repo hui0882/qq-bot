@@ -7,7 +7,7 @@ import { configManager } from './config'
 import { getUserResponseType } from './user-config'
 import { dispatchCommand } from './commands'
 import { logger } from './logger'
-import { processAIMessage } from './ai'
+import { processAIMessage, friendlyAIErrorMessage } from './ai'
 import { callLLM } from './ai/llm-client'
 import { readFileSync, unlinkSync } from 'fs'
 import { splitMessage, calculateDelay, sleep } from './message-splitter'
@@ -277,7 +277,8 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
         context: response.promptMeta?.context,
       },
     })
-    await sendTextReply(userId, `AI 请求失败：${response.error}`)
+    // 友好文案（spec 5.5）：原始错误已在上方日志留存，不透出给用户
+    await sendTextReply(userId, friendlyAIErrorMessage(response))
     return
   }
 

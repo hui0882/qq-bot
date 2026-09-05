@@ -46,6 +46,10 @@ vi.mock('../tools', () => ({
   PROMPT_TOOLS: [],
   executeToolCall: mockExecuteToolCall,
 }))
+vi.mock('@/lib/cron/tools', () => ({
+  CRON_TOOLS: [],
+  CRON_SYSTEM_PROMPT: '[CRON_SYSTEM_PROMPT_MOCK]',
+}))
 vi.mock('@/lib/school/tools', () => ({ SCHOOL_TOOLS: [] }))
 vi.mock('@/lib/logger', () => ({
   logger: {
