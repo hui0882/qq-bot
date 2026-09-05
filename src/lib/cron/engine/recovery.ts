@@ -4,6 +4,7 @@
  * 启动时执行恢复流程：
  * 1. 扫描 status='running' 的记录 → 标记为 failed
  * 2. 扫描 status='pending' 且 scheduledAt < now 的记录 → 按策略处理
+ *    （skip 策略下单次任务错过即终局：执行记录标 skipped，并回写任务 status='expired'，Spec 4.2）
  * 3. 对所有 enabled 任务重新计算下一次执行，填充缓冲
  */
 
@@ -18,6 +19,7 @@ import {
 } from './processor'
 import { PreFetchBuffer } from './buffer'
 import { normalizeScheduleAtSeconds } from './units'
+import { updateTask } from '../store'
 import { db } from '../../db'
 import { logger } from '../../logger'
 
@@ -117,6 +119,19 @@ export function recover(
         policy: missedPolicy,
         newExecutionId: newExecId,
       })
+
+      // 单次任务错过即终局（Spec 4.2）：skip 后未生成新执行 → 回写任务 status='expired'。
+      // interval/cron 任务跳过后仍有下一次，不回写终态。
+      // （skip 策略下 newExecId 为空即执行记录已被 markSkipped 且无后续排期）
+      if (missedPolicy === 'skip' && !newExecId && task.schedule.type === 'oneTime') {
+        updateTask(task.id, { status: 'expired' })
+        logger.logSystem('cron.task_expired', {
+          taskId: task.id,
+          taskName: task.name,
+          userId: task.userId,
+          reason: 'missed_skip',
+        })
+      }
     }
   } catch (err) {
     const msg = `处理错过的执行失败: ${err instanceof Error ? err.message : String(err)}`

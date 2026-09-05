@@ -33,6 +33,8 @@ vi.mock('../../../logger', () => ({
 
 import { recover, fillBuffer, pushTaskToBuffer } from '../recovery'
 import { PreFetchBuffer } from '../buffer'
+import { db } from '../../../db'
+import { logger } from '../../../logger'
 import type { Task, TaskExecution } from '../types'
 
 // ---------------------------------------------------------------------------
@@ -117,6 +119,7 @@ beforeEach(() => {
   mockGet.mockReset()
   mockRun.mockReset()
   mockAll.mockReset()
+  vi.mocked(logger.logSystem).mockClear()
 })
 
 // ---------------------------------------------------------------------------
@@ -358,9 +361,18 @@ describe('recover（宕机恢复）', () => {
     // 缓冲填充：复用新 pending 入堆
     expect(result.buffered).toBe(1)
     expect(buffer.peek()!.id).toBe('exec-next')
+    // interval 任务跳过后仍有下一次：不回写任务终态（cron_tasks.status 保持 NULL）
+    const cronTaskUpdates = vi.mocked(db.prepare).mock.calls.filter(([sql]) =>
+      String(sql).includes('UPDATE cron_tasks'),
+    )
+    expect(cronTaskUpdates).toHaveLength(0)
+    expect(logger.logSystem).not.toHaveBeenCalledWith(
+      'cron.task_expired',
+      expect.objectContaining({ taskId: 'task-interval' }),
+    )
   })
 
-  it('TC-ENGINE-007: oneTime 任务 missed pending（skip 策略）→ 标记 skipped、不再生成新 pending', () => {
+  it('TC-ENGINE-007: oneTime 任务 missed pending（skip 策略）→ 标记 skipped、回写任务 expired、不再生成新 pending', () => {
     const buffer = new PreFetchBuffer(5)
     const nowSec = Math.floor(Date.now() / 1000)
     const missedRow = makeExecutionRow({
@@ -380,11 +392,16 @@ describe('recover（宕机恢复）', () => {
     expect(result.handledMissed).toBe(0)
     expect(result.skipped).toBe(1)
     expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-onetime')
-    // 全程只有 markSkipped 一次写库，无新 Execution INSERT
-    expect(mockRun.mock.calls.length).toBe(1)
+    // 回写任务终态（Spec 4.2）：updateTask → UPDATE cron_tasks SET status='expired'
+    expect(mockRun).toHaveBeenCalledWith('expired', expect.any(Number), 'task-once')
+    // 全程只有 markSkipped + 任务终态回写两次写库，无新 Execution INSERT
+    expect(mockRun.mock.calls.length).toBe(2)
     expect(result.buffered).toBe(0)
     expect(buffer.size).toBe(0)
-    // 注：spec 4.1/4.2 要求"单次被跳过 → 任务 expired"，当前恢复路径未回写
-    // cron_tasks.status（缺口已上报主 Agent 安排开发修复，见矩阵核对报告）
+    // 回写终态时打 cron.task_expired 日志
+    expect(logger.logSystem).toHaveBeenCalledWith(
+      'cron.task_expired',
+      expect.objectContaining({ taskId: 'task-once', reason: 'missed_skip' }),
+    )
   })
 })

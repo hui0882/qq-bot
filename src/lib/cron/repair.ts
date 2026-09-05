@@ -94,7 +94,9 @@ export function repairCronTasks(): number {
           })
           fixCount++
         }
-        // 有执行记录但无成功（如重试耗尽）：由 finalize/恢复流程负责，此处不动
+        // 有执行记录但无成功：跳过补标，由运行链路回写终态——
+        // 重试耗尽（failed）由 finalize 回写 expired（reason=one_time_failed）；
+        // 宕机遗留的过期 pending 由恢复流程 markSkipped 后回写 expired（reason=missed_skip）。此处不动
       }
       continue
     }
