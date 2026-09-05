@@ -47,14 +47,16 @@ export function getTimetable(userId: string, term: string): TimetableCourseRow[]
 }
 
 export function upsertMeta(userId: string, term: string, termStartDate: string | null, active: boolean): void {
-  db.prepare(
-    `INSERT INTO school_timetable_meta (user_id, term, term_start_date, active, imported_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, term) DO UPDATE SET term_start_date = ?, active = ?, imported_at = ?`,
-  ).run(userId, term, termStartDate, active ? 1 : 0, now(), termStartDate, active ? 1 : 0, now())
-  if (active) {
-    db.prepare('UPDATE school_timetable_meta SET active = 0 WHERE user_id = ? AND term != ?').run(userId, term)
-  }
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO school_timetable_meta (user_id, term, term_start_date, active, imported_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, term) DO UPDATE SET term_start_date = ?, active = ?, imported_at = ?`,
+    ).run(userId, term, termStartDate, active ? 1 : 0, now(), termStartDate, active ? 1 : 0, now())
+    if (active) {
+      db.prepare('UPDATE school_timetable_meta SET active = 0 WHERE user_id = ? AND term != ?').run(userId, term)
+    }
+  })()
 }
 
 export function getMeta(userId: string, term: string): TimetableMeta | null {
