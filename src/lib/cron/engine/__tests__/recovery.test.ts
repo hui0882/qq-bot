@@ -31,7 +31,7 @@ vi.mock('../../../logger', () => ({
   },
 }))
 
-import { fillBuffer, pushTaskToBuffer } from '../recovery'
+import { recover, fillBuffer, pushTaskToBuffer } from '../recovery'
 import { PreFetchBuffer } from '../buffer'
 import type { Task, TaskExecution } from '../types'
 
@@ -289,5 +289,102 @@ describe('fillBuffer', () => {
     expect(count).toBe(1)
     expect(buffer.size).toBe(1)
     expect(buffer.peek()!.taskId).toBe('task-a')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Spec 第 8 章矩阵核对（TC-ENGINE-007）：宕机恢复 recover()
+// ---------------------------------------------------------------------------
+
+describe('recover（宕机恢复）', () => {
+  it('TC-ENGINE-007: running 残留 → 标记 failed（引擎宕机导致执行中断）并计数', () => {
+    const buffer = new PreFetchBuffer(5)
+    const runningRow = makeExecutionRow({
+      id: 'exec-running',
+      task_id: 'task-1',
+      status: 'running',
+      started_at: Date.now() - 60_000,
+      attempts: 1,
+    })
+    // all() 调用顺序：findRunningExecutions → findMissedExecutions
+    mockAll.mockReturnValueOnce([runningRow]).mockReturnValueOnce([])
+
+    const result = recover(buffer, [], 'skip')
+
+    expect(result.recoveredRunning).toBe(1)
+    expect(result.handledMissed).toBe(0)
+    expect(result.skipped).toBe(0)
+    expect(result.buffered).toBe(0)
+    // markFailed 参数：(error, attempts, completedAt, id)
+    expect(mockRun).toHaveBeenCalledWith('引擎宕机导致执行中断', 1, expect.any(Number), 'exec-running')
+  })
+
+  it('TC-ENGINE-007: interval 任务 missed pending（skip 策略）→ 原记录 skipped + 生成新 pending', () => {
+    const buffer = new PreFetchBuffer(5)
+    const scheduledAt = Date.now() - 60_000
+    const missedRow = makeExecutionRow({
+      id: 'exec-missed',
+      task_id: 'task-interval',
+      status: 'pending',
+      schedule_type: 'interval',
+      scheduled_at: scheduledAt,
+    })
+    mockAll.mockReturnValueOnce([]).mockReturnValueOnce([missedRow])
+
+    const task = makeTask({ id: 'task-interval', schedule: { type: 'interval', interval: 300 } })
+    // 恢复后 fillBuffer：findPendingByTask 返回新生成的 pending → 直接复用入堆
+    const expectedNext = Math.floor(scheduledAt / 1000) * 1000 + 300_000
+    mockGet.mockReturnValueOnce(
+      makeExecutionRow({
+        id: 'exec-next',
+        task_id: 'task-interval',
+        status: 'pending',
+        schedule_type: 'interval',
+        scheduled_at: expectedNext,
+      }),
+    )
+
+    const result = recover(buffer, [task], 'skip')
+
+    expect(result.recoveredRunning).toBe(0)
+    expect(result.handledMissed).toBe(1)
+    expect(result.skipped).toBe(0)
+    // 原 missed 执行被标记 skipped：markSkipped 参数 (completedAt, id)
+    expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-missed')
+    // 新 pending Execution 的 scheduled_at = 上一条计划时间（按秒对齐）+ interval
+    const insert = mockRun.mock.calls.find((call) => call.length === 18)
+    expect(insert).toBeDefined()
+    expect(insert![3]).toBe(expectedNext)
+    // 缓冲填充：复用新 pending 入堆
+    expect(result.buffered).toBe(1)
+    expect(buffer.peek()!.id).toBe('exec-next')
+  })
+
+  it('TC-ENGINE-007: oneTime 任务 missed pending（skip 策略）→ 标记 skipped、不再生成新 pending', () => {
+    const buffer = new PreFetchBuffer(5)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const missedRow = makeExecutionRow({
+      id: 'exec-onetime',
+      task_id: 'task-once',
+      status: 'pending',
+      schedule_type: 'oneTime',
+      scheduled_at: (nowSec - 3600) * 1000,
+    })
+    mockAll.mockReturnValueOnce([]).mockReturnValueOnce([missedRow])
+
+    const task = makeTask({ id: 'task-once', schedule: { type: 'oneTime', at: nowSec - 3600 } })
+
+    const result = recover(buffer, [task], 'skip')
+
+    // 单次任务错过即终局：不补排新执行
+    expect(result.handledMissed).toBe(0)
+    expect(result.skipped).toBe(1)
+    expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-onetime')
+    // 全程只有 markSkipped 一次写库，无新 Execution INSERT
+    expect(mockRun.mock.calls.length).toBe(1)
+    expect(result.buffered).toBe(0)
+    expect(buffer.size).toBe(0)
+    // 注：spec 4.1/4.2 要求"单次被跳过 → 任务 expired"，当前恢复路径未回写
+    // cron_tasks.status（缺口已上报主 Agent 安排开发修复，见矩阵核对报告）
   })
 })

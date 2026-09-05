@@ -61,6 +61,32 @@ describe('cron_tasks status 终态列（store 层）', () => {
     expect(getTask(task.id)!.status).toBeUndefined()
   })
 
+  it('TC-STATE-007: 修改已完成任务的调度 → status 清空重新激活（真实 DB 全字段重建流）', () => {
+    // 模拟 updateScheduledTask 改调度时的重建写入：新调度字段 + status:null + nextRunAt 重算
+    const task = createTestTask('已完成待重新激活')
+    updateTask(task.id, { status: 'completed' })
+    expect(getTask(task.id)!.status).toBe('completed')
+
+    const newNextRunSec = Math.floor(Date.now() / 1000) + 3600
+    updateTask(task.id, {
+      scheduleRaw: 'at 2026-09-06T10:00',
+      scheduleType: 'at',
+      scheduleAt: newNextRunSec,
+      scheduleCron: undefined,
+      scheduleInterval: undefined,
+      nextRunAt: newNextRunSec * 1000,
+      status: null, // 清空终态（completed/expired → 重新激活）
+    })
+
+    const reactivated = getTask(task.id)!
+    expect(reactivated.status).toBeUndefined() // 终态已清空
+    expect(reactivated.scheduleType).toBe('at')
+    expect(reactivated.scheduleAt).toBe(newNextRunSec)
+    expect(reactivated.scheduleCron).toBeUndefined()
+    expect(reactivated.scheduleInterval).toBeUndefined()
+    expect(reactivated.nextRunAt).toBe(newNextRunSec * 1000)
+  })
+
   it('updateTask 不传 status（undefined）时不改动现有 status', () => {
     const task = createTestTask('不受影响任务')
     updateTask(task.id, { status: 'completed' })
