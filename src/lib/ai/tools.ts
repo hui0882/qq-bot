@@ -256,7 +256,7 @@ export async function executeToolCall(userId: number, toolName: string, args: Re
       // 尝试 school 工具（动态导入避免循环依赖）
       try {
         const { executeSchoolTool } = await import('@/lib/school/tools')
-        return await executeSchoolTool(userId, toolName)
+        return await executeSchoolTool(userId, toolName, args)
       } catch {
         return { success: false, message: `未知工具: ${toolName}` }
       }
