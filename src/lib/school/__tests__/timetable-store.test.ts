@@ -65,6 +65,13 @@ describe('meta / active 学期', () => {
     expect(old.active).toBe(false)
     expect(old.term_start_date).toBe('2026-02-23')
   })
+  it('term_start_date 传 null 不清空已存开学日期（教学历瞬态失败保护）', () => {
+    upsertMeta('u1', '2026-2027-1', '2026-09-07', true)
+    upsertMeta('u1', '2026-2027-1', null, true)
+    expect(getMeta('u1', '2026-2027-1')?.term_start_date).toBe('2026-09-07')
+    upsertMeta('u1', '2026-2027-1', '2026-03-02', false)
+    expect(getMeta('u1', '2026-2027-1')?.term_start_date).toBe('2026-03-02')
+  })
   it('无 active 返回 null', () => {
     expect(getActiveTerm('nobody')).toBeNull()
     expect(getMeta('nobody', 'x')).toBeNull()
