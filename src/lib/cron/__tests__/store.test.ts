@@ -97,6 +97,7 @@ describe('Cron Store', () => {
       { name: 'run_count' },
       { name: 'silent' },
       { name: 'retry_count' },
+      { name: 'status' },
       { name: 'created_at' },
       { name: 'updated_at' },
     ]

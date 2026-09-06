@@ -24,6 +24,27 @@ export interface BuiltContext {
   relatedMemories: string[]
 }
 
+// ============ 内部工具 ============
+
+/** 两位补零 */
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+/**
+ * 历史消息渲染（spec 5.6 / TC-MEM）：
+ * created_at 有效（>0）时在 content 前加本地时间前缀 `[MM-DD HH:mm] `，
+ * 供模型判断上一轮距当前系统时间多久；旧数据（0/缺失/非法）原样返回。
+ * 仅在 buildContext 输出时渲染，存储结构与 role 不变。
+ */
+function renderMessageContent(content: string, createdAt?: number | null): string {
+  if (!createdAt || typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) {
+    return content
+  }
+  const d = new Date(createdAt)
+  return `[${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}] ${content}`
+}
+
 // ============ Memory Manager ============
 
 class MemoryManagerImpl {
@@ -52,10 +73,10 @@ class MemoryManagerImpl {
       userProfiles[p.key] = p.value
     }
 
-    // 4. 获取最近消息
+    // 4. 获取最近消息（历史消息渲染 [MM-DD HH:mm] 时间戳前缀，见 renderMessageContent）
     const recentMessages = cached.recentMessages
       .slice(-recentLimit * 2)
-      .map(m => ({ role: m.role, content: m.content }))
+      .map(m => ({ role: m.role, content: renderMessageContent(m.content, m.created_at) }))
 
     // 5. 搜索相关记忆
     const relatedMemories = this.searchRelatedMemories(userId, currentMessage)

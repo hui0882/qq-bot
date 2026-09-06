@@ -88,31 +88,42 @@ export function casRunning(executionId: string, now: number = Date.now()): boole
 /**
  * 更新执行状态为成功
  *
+ * 仅允许 running → success（带 status='running' 条件），
+ * 防止并发场景下无条件覆盖其他实例已写入的终态（cancelled/skipped 等）。
+ *
  * @param executionId - 执行记录 ID
  * @param result - 执行结果
  * @param duration - 执行耗时（毫秒）
+ * @returns 是否成功写入（changes > 0）；false 表示记录已非 running，终态被保留
  */
-export function markSuccess(executionId: string, result: string, duration: number): void {
-  db.prepare(`
+export function markSuccess(executionId: string, result: string, duration: number): boolean {
+  const result_ = db.prepare(`
     UPDATE task_executions
     SET status = 'success', result = ?, duration = ?, completed_at = ?
-    WHERE id = ?
+    WHERE id = ? AND status = 'running'
   `).run(result, duration, Date.now(), executionId)
+
+  return result_.changes > 0
 }
 
 /**
  * 更新执行状态为失败
  *
+ * 仅允许 running → failed（带 status='running' 条件），理由同 markSuccess。
+ *
  * @param executionId - 执行记录 ID
  * @param error - 错误信息
  * @param attempts - 尝试次数
+ * @returns 是否成功写入（changes > 0）；false 表示记录已非 running，终态被保留
  */
-export function markFailed(executionId: string, error: string, attempts: number): void {
-  db.prepare(`
+export function markFailed(executionId: string, error: string, attempts: number): boolean {
+  const result = db.prepare(`
     UPDATE task_executions
     SET status = 'failed', error = ?, attempts = ?, completed_at = ?
-    WHERE id = ?
+    WHERE id = ? AND status = 'running'
   `).run(error, attempts, Date.now(), executionId)
+
+  return result.changes > 0
 }
 
 /**
@@ -275,8 +286,10 @@ function calculateNextRunForEngine(expression: string, afterSec: number): number
 
   const [minuteF, hourF, domF, monthF, dowF] = fields
 
-  // 从 afterSec 开始，逐分钟向后搜索
-  let candidate = afterSec + 60 // 至少下一分钟
+  // 从 afterSec 所在分钟的对齐点开始，逐分钟向后搜索。
+  // 先对齐到下一个整分钟（抹掉秒级尾差），
+  // 否则旧实现会产出 08:00:46 这类带尾差的 next_run_at（P2）。
+  let candidate = afterSec - (afterSec % 60) + 60 // 下一个整分钟
   const maxSearch = afterSec + 366 * 86400 // 最多搜索一年
 
   while (candidate < maxSearch) {

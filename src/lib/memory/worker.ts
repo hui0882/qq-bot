@@ -65,6 +65,76 @@ const MEMORY_AGENT_PROMPT = `你是一个记忆管理助手。你的任务是分
 
 请输出 JSON：`
 
+// ============ JSON 提取（解析容错） ============
+
+/**
+ * 从 LLM 响应文本中提取首个完整的 JSON 对象字符串
+ *
+ * 容错策略（LLM 可能不严格遵守"只输出 JSON"指令）：
+ * 1. 剥离 markdown 代码栅栏（```json ... ``` / ``` ... ```）
+ * 2. 允许 JSON 前后有其他说明文本，从首个 '{' 开始按括号配对截取平衡块
+ *    （正确跳过字符串字面量内的 '{' '}' 和转义引号，比 indexOf/lastIndexOf 更稳）
+ *
+ * @returns JSON 对象字符串；无法提取时返回 null
+ */
+export function extractJsonBlock(content: string): string | null {
+  if (!content) return null
+
+  let text = content.trim()
+
+  // 1. 剥离 markdown 代码栅栏（栅栏未闭合的场景由第 2 步兜底）
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fenceMatch) {
+    text = fenceMatch[1].trim()
+  }
+
+  // 2. 从首个 '{' 开始截取括号平衡的 JSON 块
+  const start = text.indexOf('{')
+  if (start === -1) return null
+
+  let depth = 0
+  let inString = false
+  let escaped = false
+
+  for (let i = start; i < text.length; i++) {
+    const ch = text.charAt(i)
+
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      depth++
+    } else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        return text.substring(start, i + 1)
+      }
+    }
+  }
+
+  // 括号始终未闭合（截断/损坏的响应），无法提取
+  return null
+}
+
+/**
+ * 生成用于日志的响应内容摘要（截断，避免刷屏）
+ */
+function summarizeForLog(content: string | undefined): string {
+  const text = (content ?? '').trim()
+  if (!text) return 'empty response'
+  return text.length > 200 ? `${text.slice(0, 200)}...` : text
+}
+
 // ============ Worker 状态 ============
 
 class MemoryWorkerImpl {
@@ -213,7 +283,14 @@ class MemoryWorkerImpl {
       // 6. 解析结果
       const result = this.parseResponse(response.content)
       if (!result) {
-        console.error(`[MemoryWorker] Failed to parse response for user ${userId}`)
+        // 解析失败：将本批消息标记为已处理，放弃本轮摘要。
+        // 若不标记，消息会持续堆积并每轮重新触发 LLM，形成无限重试。
+        // 记忆摘要丢失一轮回合可接受，无限重试不可接受。
+        memoryManager.markProcessed(messages.map(m => m.id))
+        const reason = summarizeForLog(response.content)
+        console.error(
+          `[MemoryWorker] Give up parsing for user ${userId} (${messages.length} messages marked processed): ${reason}`
+        )
         return false
       }
 
@@ -250,21 +327,9 @@ class MemoryWorkerImpl {
    */
   private parseResponse(content: string): MemoryAgentResult | null {
     try {
-      // 尝试提取 JSON（可能被包裹在 ```json ... ``` 中）
-      let jsonStr = content.trim()
-
-      // 移除 markdown 代码块标记
-      const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/)
-      if (jsonMatch) {
-        jsonStr = jsonMatch[1].trim()
-      }
-
-      // 尝试找到 JSON 对象
-      const start = jsonStr.indexOf('{')
-      const end = jsonStr.lastIndexOf('}')
-      if (start === -1 || end === -1) return null
-
-      jsonStr = jsonStr.substring(start, end + 1)
+      // 提取 JSON（剥离代码栅栏、按平衡块截取，容忍响应中的其他文本）
+      const jsonStr = extractJsonBlock(content)
+      if (!jsonStr) return null
 
       const parsed = JSON.parse(jsonStr)
 

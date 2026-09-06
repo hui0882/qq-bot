@@ -10,6 +10,8 @@ import {
   isValidCron,
   calculateNextRun,
   cronToReadable,
+  applyTimeShift,
+  parseTimeShiftSeconds,
 } from '../parser'
 import type { CronTask } from '../types'
 
@@ -220,5 +222,287 @@ describe('cronToReadable', () => {
 
   it('应该转换每 N 分钟任务', () => {
     expect(cronToReadable('*/15 * * * *')).toBe('每 15 分钟')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// applyTimeShift —— 批量时间平移支撑（Spec 第 8 章 TC-SHIFT-001 ~ 007）
+// ---------------------------------------------------------------------------
+
+describe('parseTimeShiftSeconds', () => {
+  it('TC-SHIFT-007: 非法格式 "+abc" 解析为 null', () => {
+    expect(parseTimeShiftSeconds('+abc')).toBeNull()
+  })
+
+  it('TC-SHIFT-007: 非法格式 "30m"（缺少符号）解析为 null', () => {
+    expect(parseTimeShiftSeconds('30m')).toBeNull()
+  })
+
+  it('TC-SHIFT-007: 非法格式 "+1x"（非法单位）解析为 null', () => {
+    expect(parseTimeShiftSeconds('+1x')).toBeNull()
+  })
+
+  it('合法格式换算为秒（m=60 / h=3600 / d=86400，负号取反）', () => {
+    expect(parseTimeShiftSeconds('+30m')).toBe(1800)
+    expect(parseTimeShiftSeconds('-1h')).toBe(-3600)
+    expect(parseTimeShiftSeconds('+1d')).toBe(86400)
+  })
+})
+
+describe('applyTimeShift', () => {
+  describe('oneTime（at）平移', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-05T12:00:00'))
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('TC-SHIFT-001: oneTime +30m 目标时刻后移 30 分钟', () => {
+      const at = Math.floor(new Date('2026-09-05T14:00:00').getTime() / 1000)
+      const result = applyTimeShift({ scheduleType: 'at', scheduleAt: at }, 1800)
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleAt).toBe(at + 1800)
+        expect(result.scheduleCron).toBeUndefined()
+      }
+    })
+
+    it('TC-SHIFT-005: oneTime 平移后仍未来 → 正常生效', () => {
+      const at = Math.floor(new Date('2026-09-05T12:10:00').getTime() / 1000)
+      const result = applyTimeShift({ scheduleType: 'at', scheduleAt: at }, -300)
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleAt).toBe(at - 300)
+      }
+    })
+
+    it('TC-SHIFT-006: oneTime 平移到过去 → 该条失败并说明', () => {
+      const at = Math.floor(new Date('2026-09-05T12:05:00').getTime() / 1000)
+      const result = applyTimeShift({ scheduleType: 'at', scheduleAt: at }, -3600)
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.reason).toContain('平移后时间已过')
+      }
+    })
+  })
+
+  describe('cron 平移', () => {
+    it('TC-SHIFT-002: cron -30m 日内时分前移', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '0 10 * * *' },
+        -1800,
+      )
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleCron).toBe('30 9 * * *')
+        expect(result.scheduleAt).toBeUndefined()
+      }
+    })
+
+    it('TC-SHIFT-003: cron 00:10 前移 -30m → 回绕至前一日 23:40（日内回绕）', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '10 0 * * *' },
+        -1800,
+      )
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleCron).toBe('40 23 * * *')
+      }
+    })
+
+    it('TC-SHIFT-003: cron `0 10 * * *` -30m → `30 9 * * *`（计划文档用例）', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '0 10 * * *' },
+        -1800,
+      )
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleCron).toBe('30 9 * * *')
+      }
+    })
+
+    it('TC-SHIFT-004: cron 23:45 +30m → 回绕至 00:15（mod 1440 跨日回绕）', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '45 23 * * *' },
+        1800,
+      )
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.scheduleCron).toBe('15 0 * * *')
+      }
+    })
+
+    it('TC-SHIFT-004: cron 平移后 dom/month/dow 字段保持不变', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '0 9 * * 1-5' },
+        -3600,
+      )
+
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        // 9:00 - 1h → 8:00，dom/month/dow 不动
+        expect(result.scheduleCron).toBe('0 8 * * 1-5')
+      }
+    })
+
+    it('TC-SHIFT-007: cron 时/分含 */N → cron 表达式过复杂，无法平移', () => {
+      const result = applyTimeShift(
+        { scheduleType: 'cron', scheduleCron: '*/5 * * * *' },
+        1800,
+      )
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.reason).toContain('过复杂')
+      }
+    })
+
+    it('TC-SHIFT-007: cron 时/分含 * 或范围 → 无法平移', () => {
+      const star = applyTimeShift({ scheduleType: 'cron', scheduleCron: '30 * * * *' }, 1800)
+      expect(star.ok).toBe(false)
+
+      const range = applyTimeShift({ scheduleType: 'cron', scheduleCron: '0 9-18 * * *' }, 1800)
+      expect(range.ok).toBe(false)
+      if (!range.ok) {
+        expect(range.reason).toContain('过复杂')
+      }
+    })
+  })
+
+  describe('输入异常', () => {
+    it('TC-SHIFT-007: interval（every）任务平移 → 失败并说明不适用', () => {
+      const result = applyTimeShift({ scheduleType: 'every' }, 1800)
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.reason).toContain('间隔任务不支持时间平移')
+      }
+    })
+
+    it('TC-SHIFT-007: 非法平移量（NaN，对应 "+abc" 解析失败）→ 失败', () => {
+      const result = applyTimeShift({ scheduleType: 'cron', scheduleCron: '0 10 * * *' }, NaN)
+
+      expect(result.ok).toBe(false)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Spec 第 8 章矩阵核对（TC-PARSER-001 ~ 010）
+// ---------------------------------------------------------------------------
+
+describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
+  it('TC-PARSER-001: "at 2026-09-06T08:00" 解析为 at 且时间戳正确', () => {
+    const result = parseSchedule('at 2026-09-06T08:00')
+
+    expect(result.type).toBe('at')
+    // 与本地时区解析的完整日期时间精确一致（解析器内部即 new Date('2026-09-06T08:00:00')）
+    expect(result.at).toBe(Math.floor(new Date('2026-09-06T08:00:00').getTime() / 1000))
+  })
+
+  it('TC-PARSER-002: "at 08:00"（未来）解析为 at，落在今日该时刻', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-05T06:00:00'))
+    try {
+      const result = parseSchedule('at 08:00')
+
+      expect(result.type).toBe('at')
+      expect(result.at).toBe(Math.floor(new Date('2026-09-05T08:00:00').getTime() / 1000))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('TC-PARSER-003: every 5m / 2h / 1d 秒数换算正确（300/7200/86400）', () => {
+    expect(parseSchedule('every 5m')).toMatchObject({ type: 'every', interval: 300 })
+    expect(parseSchedule('every 2h')).toMatchObject({ type: 'every', interval: 7200 })
+    expect(parseSchedule('every 1d')).toMatchObject({ type: 'every', interval: 86400 })
+  })
+
+  it('TC-PARSER-004: 合法 cron "0 8 * * 1-5" 解析为 cron 且表达式原样保留', () => {
+    const result = parseSchedule('0 8 * * 1-5')
+
+    expect(result.type).toBe('cron')
+    expect(result.cron).toBe('0 8 * * 1-5')
+  })
+
+  it('TC-PARSER-005: "at 08:00" 当前已 09:00 → 自动调整为明天 08:00', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-05T09:00:00'))
+    try {
+      const result = parseSchedule('at 08:00')
+
+      expect(result.type).toBe('at')
+      expect(result.at).toBe(Math.floor(new Date('2026-09-06T08:00:00').getTime() / 1000))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('TC-PARSER-006: "every 1m" 最小间隔通过解析（60 秒）', () => {
+    const result = parseSchedule('every 1m')
+
+    expect(result.type).toBe('every')
+    expect(result.interval).toBe(60)
+  })
+
+  it('TC-PARSER-007: cron dow=7 视为周日（下次触发落在周日 08:00）', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-02T12:00:00'))
+    try {
+      const task: CronTask = {
+        id: 'dow7',
+        userId: 'user',
+        name: '周日任务',
+        scheduleRaw: '0 8 * * 7',
+        scheduleType: 'cron',
+        scheduleCron: '0 8 * * 7',
+        prompt: 'test',
+        outputFormat: 'text',
+        enabled: true,
+        runCount: 0,
+        silent: false,
+        retryCount: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+
+      const nextRunDate = new Date(calculateNextRun(task) * 1000)
+
+      expect(nextRunDate.getDay()).toBe(0) // 周日
+      expect(nextRunDate.getHours()).toBe(8)
+      expect(nextRunDate.getMinutes()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('TC-PARSER-008: 空字符串报错且信息明确（调度规则不能为空）', () => {
+    expect(() => parseSchedule('   ')).toThrow('调度规则不能为空')
+  })
+
+  it('TC-PARSER-009: "every 0m" 报错（间隔值必须大于 0）', () => {
+    expect(() => parseSchedule('every 0m')).toThrow('间隔值必须大于 0')
+  })
+
+  it('TC-PARSER-010: cron 6 字段 / 非法字段报错且信息明确', () => {
+    // 6 字段：不是合法 5 位 cron，也不是 at/every → 明确报错
+    expect(() => parseSchedule('0 9 * * * *')).toThrow('无法识别的调度规则')
+    // 4 字段同样报错
+    expect(() => parseSchedule('0 9 * *')).toThrow('无法识别的调度规则')
+    // 非法字段值（月份 13）被 node-cron 拒绝 → 明确报错
+    expect(() => parseSchedule('0 9 * 13 *')).toThrow('无法识别的调度规则')
+    // 错误信息包含支持的格式提示
+    expect(() => parseSchedule('0 9 * * * *')).toThrow(/at <时间> \| every <间隔> \| <cron表达式>/)
   })
 })

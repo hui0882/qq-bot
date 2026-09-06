@@ -1,11 +1,73 @@
 // src/lib/ai/llm-client.ts
 import type { LLMRequest, LLMResponse } from './types'
+import { logger } from '../logger'
 
 /**
  * 调用 OpenAI 兼容 API，支持 function calling。
- * 纯函数，无副作用。
+ *
+ * 内置统一重试：首次 + 最多 5 次重试，指数退避 1s/2s/4s/8s/16s + 随机抖动。
+ * - 可重试：网络错误、超时、HTTP 429、HTTP 5xx、200 但无 choices
+ * - 不可重试：HTTP 400/401/403（立即返回）
+ * - 每次重试记录日志事件 llm.retry（重试序号、错误、下次延迟）
+ * - 重试耗尽且最后错误为 429 时，返回带 rateLimited: true 的响应
  */
 export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
+  let last: CallOutcome = { response: { content: '' }, retryable: false }
+
+  for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
+    if (attempt > 0) {
+      const delay = RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * JITTER_MAX)
+      logger.logSystem('llm.retry', {
+        attempt,
+        error: last.response.error,
+        nextDelayMs: delay,
+      })
+      await sleep(delay)
+    }
+
+    last = await callOnce(request)
+
+    if (!last.response.error) return last.response
+    if (!last.retryable) return last.response
+  }
+
+  return last.response
+}
+
+// ============ 重试配置 ============
+
+/** 重试退避序列（毫秒）：1s / 2s / 4s / 8s / 16s */
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]
+
+/** 每次退避附加的随机抖动上限（毫秒） */
+const JITTER_MAX = 500
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * 单次调用结果
+ *
+ * response: 返回给调用方的响应（error 非空表示失败）
+ * retryable: 该失败是否值得重试（false 时立即返回，不再重试）
+ */
+interface CallOutcome {
+  response: LLMResponse
+  retryable: boolean
+}
+
+// ============ 单次调用 ============
+
+/**
+ * 执行单次 LLM 调用（无重试）
+ *
+ * 将各类失败归一化为 CallOutcome：
+ * - HTTP 400/401/403 → retryable: false（客户端参数/鉴权错误，重试无意义）
+ * - HTTP 429 → retryable: true，error 为「API 限流 (429)」，耗尽时返回体带 rateLimited
+ * - HTTP 5xx / 网络错误 / 超时 / 200 但无 choices → retryable: true
+ */
+async function callOnce(request: LLMRequest): Promise<CallOutcome> {
   const { messages, config, tools } = request
   const { baseUrl, apiKey, model, maxTokens, temperature } = config
 
@@ -43,9 +105,27 @@ export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
 
     if (!response.ok) {
       const errorText = await response.text()
+
+      // 不可重试：客户端参数 / 鉴权类错误
+      if (response.status === 400 || response.status === 401 || response.status === 403) {
+        return {
+          response: { content: '', error: `API 错误 (${response.status}): ${errorText}` },
+          retryable: false,
+        }
+      }
+
+      // 限流：单独给出友好错误并携带 rateLimited 标记
+      if (response.status === 429) {
+        return {
+          response: { content: '', error: 'API 限流 (429)', rateLimited: true },
+          retryable: true,
+        }
+      }
+
+      // 其余（含 5xx）：可重试
       return {
-        content: '',
-        error: `API 错误 (${response.status}): ${errorText}`,
+        response: { content: '', error: `API 错误 (${response.status}): ${errorText}` },
+        retryable: true,
       }
     }
 
@@ -67,8 +147,8 @@ export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
     const choice = data.choices?.[0]
     if (!choice?.message) {
       return {
-        content: '',
-        error: 'API 返回空响应',
+        response: { content: '', error: 'API 返回空响应' },
+        retryable: true,
       }
     }
 
@@ -85,13 +165,13 @@ export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
       result.toolCalls = choice.message.tool_calls
     }
 
-    return result
+    return { response: result, retryable: false }
   } catch (err) {
     const message = err instanceof Error ? err.message : '未知错误'
-    // 区分超时和其他错误
+    // 区分超时和其他错误（网络错误、超时均可重试）
     if (message.includes('timeout') || message.includes('TimeoutError')) {
-      return { content: '', error: '请求超时（60s）' }
+      return { response: { content: '', error: '请求超时（60s）' }, retryable: true }
     }
-    return { content: '', error: `请求失败: ${message}` }
+    return { response: { content: '', error: `请求失败: ${message}` }, retryable: true }
   }
 }

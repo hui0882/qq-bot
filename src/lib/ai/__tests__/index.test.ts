@@ -43,8 +43,20 @@ vi.mock('../llm-client', () => ({ callLLM: mockCallLLM }))
 vi.mock('@/lib/db/queries/ai', () => ({ getUserAIConfig: mockGetUserAIConfig }))
 vi.mock('../prompt', () => ({ buildSystemPrompt: mockBuildSystemPrompt }))
 vi.mock('../tools', () => ({
-  PROMPT_TOOLS: [],
+  // 提供一个非空工具定义，便于断言多步循环中每轮回传都绑定同一份工具定义
+  PROMPT_TOOLS: [{
+    type: 'function',
+    function: {
+      name: 'get_prompt',
+      description: 'mock tool definition',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  }],
   executeToolCall: mockExecuteToolCall,
+}))
+vi.mock('@/lib/cron/tools', () => ({
+  CRON_TOOLS: [],
+  CRON_SYSTEM_PROMPT: '[CRON_SYSTEM_PROMPT_MOCK]',
 }))
 vi.mock('@/lib/school/tools', () => ({ SCHOOL_TOOLS: [] }))
 vi.mock('@/lib/logger', () => ({
@@ -160,6 +172,8 @@ describe('processAIMessage 工具调用日志', () => {
     mockCallLLM
       .mockResolvedValueOnce(toolCallResponse('call_xyz', 'set_prompt'))
       .mockResolvedValueOnce({ content: '', error: 'API 错误 (500): boom' })
+      // 空 content 兜底的总结调用也失败
+      .mockResolvedValueOnce({ content: '', error: '总结失败' })
     mockExecuteToolCall.mockResolvedValue({ success: false, message: '提示词内容不能为空' })
 
     const response = await processAIMessage(7, '设置提示词', 'text', globalConfig)
@@ -177,8 +191,9 @@ describe('processAIMessage 工具调用日志', () => {
     expect(endCall.resultMessage).toBe('提示词内容不能为空')
     expect(endCall.duration).toEqual(expect.any(Number))
 
-    // 第二次 LLM 失败时回退使用工具结果作为回复内容
-    expect(response.content).toBe('提示词内容不能为空')
+    // 二次生成与总结调用均失败：返回按工具结果成败区分的简短文案，绝不回显工具结果原文
+    expect(response.content).toBe('操作未能完成，请稍后再试。')
+    expect(response.content).not.toBe('提示词内容不能为空')
   })
 
   it('无工具调用时不产生 logTool 日志', async () => {
@@ -206,5 +221,415 @@ describe('processAIMessage 工具调用日志', () => {
     expect(endCall.toolCallId).toBe('call_pair_1')
     expect(startCall.tool).toBe('get_prompt')
     expect(endCall.tool).toBe('get_prompt')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 文本工具调用恢复（dots 模型把 tool_calls 以文本形式输出在 content 中）
+// ---------------------------------------------------------------------------
+
+/** 文本调用块（data/logs/2026-09-05.jsonl 真实样本格式，ID 脱敏） */
+function textToolCallContent(name = 'batch_delete_scheduled_tasks', argsJson = '["taskaaaa", "taskbbbb"]'): string {
+  return [
+    '好的，马上为您处理。',
+    '<dots_function_call>',
+    `<invoke name="${name}">`,
+    '<parameter name="task_ids">',
+    argsJson,
+    '</parameter>',
+    '</invoke>',
+    '</dots_function_call>',
+  ].join('\n')
+}
+
+describe('processAIMessage 文本工具调用恢复', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+
+    mockGetUserAIConfig.mockReturnValue(undefined)
+    mockBuildSystemPrompt.mockReturnValue({ role: 'system', content: '系统提示词' })
+    mockBuildContext.mockReturnValue({
+      userProfiles: {},
+      conversationSummary: '',
+      recentMessages: [],
+      relatedMemories: [],
+    })
+  })
+
+  it('无原生 toolCalls 时从 content 恢复工具调用并执行，最终回复不含调用文本', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: textToolCallContent() })
+      .mockResolvedValueOnce({ content: '已经删除了 2 个定时任务' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除 2 个任务' })
+
+    const response = await processAIMessage(42, '删除所有已完成的定时任务', 'text', globalConfig)
+
+    // 工具以恢复出的参数被执行
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(1)
+    expect(mockExecuteToolCall).toHaveBeenCalledWith(
+      42,
+      'batch_delete_scheduled_tasks',
+      { task_ids: ['taskaaaa', 'taskbbbb'] },
+    )
+
+    // 最终 content 不含任何调用文本
+    expect(response.content).toBe('已经删除了 2 个定时任务')
+    expect(response.content).not.toContain('<dots_function_call>')
+    expect(response.content).not.toContain('<invoke')
+
+    // 恢复的调用走原生日志路径（start/end 配对）
+    expect(mockLogTool).toHaveBeenCalledTimes(2)
+    expect(mockLogTool.mock.calls[0][0].tool).toBe('batch_delete_scheduled_tasks')
+  })
+
+  it('恢复路径的二次生成 assistant 消息携带恢复出的 tool_calls 且 content 为剥离后正文', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: textToolCallContent() })
+      .mockResolvedValueOnce({ content: '搞定了' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除' })
+
+    await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    const secondCallArg = mockCallLLM.mock.calls[1][0]
+    const assistantMsg = secondCallArg.messages.find(
+      (m: { role: string }) => m.role === 'assistant',
+    )
+    expect(assistantMsg.content).toBe('好的，马上为您处理。')
+    expect(assistantMsg.tool_calls).toHaveLength(1)
+    expect(assistantMsg.tool_calls[0].function.name).toBe('batch_delete_scheduled_tasks')
+    expect(JSON.parse(assistantMsg.tool_calls[0].function.arguments)).toEqual({
+      task_ids: ['taskaaaa', 'taskbbbb'],
+    })
+  })
+
+  it('纯调用块（无正文）时剥离后正文为空，恢复流程正常走通', async () => {
+    const pure = textToolCallContent().split('\n').slice(1).join('\n')
+    mockCallLLM
+      .mockResolvedValueOnce({ content: pure })
+      .mockResolvedValueOnce({ content: '删除完成' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(1)
+    expect(response.content).toBe('删除完成')
+  })
+
+  it('二次生成的回复又输出调用块时：恢复出的调用被继续执行而非回显', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: textToolCallContent() })
+      // 二次回复模型又输出了纯调用块（抽风场景）：多步循环下继续执行该调用
+      .mockResolvedValueOnce({
+        content: textToolCallContent().split('\n').slice(1).join('\n'),
+      })
+      .mockResolvedValueOnce({ content: '好的，已全部处理完成。' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 工具结果兜底文案' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    // 两轮调用都被执行
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(2)
+    expect(mockLogTool).toHaveBeenCalledTimes(4)
+
+    // 最终回复来自第三次生成，不泄露任何调用文本，也不回显工具结果原文
+    expect(response.content).toBe('好的，已全部处理完成。')
+    expect(response.content).not.toContain('<dots_function_call>')
+    expect(response.content).not.toContain('<invoke')
+    expect(response.content).not.toBe('✅ 工具结果兜底文案')
+  })
+
+  it('二次生成回复混入调用块且带正文时：调用被执行，正文作为 assistant 上下文保留', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: textToolCallContent() })
+      // 二次回复含正文+调用块：正文保留为上下文，调用继续执行
+      .mockResolvedValueOnce({ content: textToolCallContent('delete_scheduled_task', 'taskeeee') })
+      .mockResolvedValueOnce({ content: '已删除任务 taskeeee。' })
+    mockExecuteToolCall
+      .mockResolvedValueOnce({ success: true, message: '✅ 已删除 2 个任务' })
+      .mockResolvedValueOnce({ success: true, message: '✅ 已删除 taskeeee' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    // 第二轮的 delete 调用按恢复出的参数执行
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(2)
+    expect(mockExecuteToolCall).toHaveBeenNthCalledWith(2, 42, 'delete_scheduled_task', { task_ids: 'taskeeee' })
+
+    // 第三次生成的消息数组中，第二轮 assistant 消息携带剥离后的正文与新恢复的调用
+    const thirdCallArg = mockCallLLM.mock.calls[2][0]
+    const assistantMsgs = thirdCallArg.messages.filter((m: { role: string }) => m.role === 'assistant')
+    expect(assistantMsgs).toHaveLength(2)
+    expect(assistantMsgs[1].content).toBe('好的，马上为您处理。')
+    expect(assistantMsgs[1].tool_calls[0].function.name).toBe('delete_scheduled_task')
+
+    // 最终回复为自然语言，无调用文本泄露
+    expect(response.content).toBe('已删除任务 taskeeee。')
+    expect(response.content).not.toContain('<dots_function_call>')
+    expect(response.content).not.toContain('<invoke')
+  })
+
+  it('原生 toolCalls 已存在时不做文本恢复（不重复处理）', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({
+        content: textToolCallContent('batch_delete_scheduled_tasks', '["leakedaaa"]'),
+        toolCalls: [
+          { id: 'call_native', type: 'function', function: { name: 'get_prompt', arguments: '{"k":"native"}' } },
+        ],
+      })
+      .mockResolvedValueOnce({ content: '原生路径最终回复' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: 'ok' })
+
+    const response = await processAIMessage(42, '查提示词', 'text', globalConfig)
+
+    // 工具按原生参数执行，而非从 content 恢复的调用
+    expect(mockExecuteToolCall).toHaveBeenCalledWith(42, 'get_prompt', { k: 'native' })
+    expect(mockExecuteToolCall).not.toHaveBeenCalledWith(
+      42,
+      'batch_delete_scheduled_tasks',
+      expect.anything(),
+    )
+    expect(response.content).toBe('原生路径最终回复')
+  })
+
+  it('正常文本回复不受兜底剥离影响（原样返回）', async () => {
+    const content = '  这是一段正常回复，结尾保留空格。 '
+    mockCallLLM.mockResolvedValueOnce({ content })
+
+    const response = await processAIMessage(42, '你好', 'text', globalConfig)
+
+    expect(response.content).toBe(content)
+    expect(mockExecuteToolCall).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 多步工具调用循环（工具结果回传时绑定 tools，循环直到纯文本或达到轮数上限）
+// ---------------------------------------------------------------------------
+
+/** 纯文本调用块（无正文），工具名/参数名/参数值可自定义 */
+function dotsCall(
+  name = 'batch_delete_scheduled_tasks',
+  paramName = 'task_ids',
+  value = '["taskaaaa", "taskbbbb"]',
+): string {
+  return [
+    '<dots_function_call>',
+    `<invoke name="${name}">`,
+    `<parameter name="${paramName}">`,
+    value,
+    '</parameter>',
+    '</invoke>',
+    '</dots_function_call>',
+  ].join('\n')
+}
+
+describe('processAIMessage 多步工具循环与空回复兜底', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+
+    mockGetUserAIConfig.mockReturnValue(undefined)
+    mockBuildSystemPrompt.mockReturnValue({ role: 'system', content: '系统提示词' })
+    mockBuildContext.mockReturnValue({
+      userProfiles: {},
+      conversationSummary: '',
+      recentMessages: [],
+      relatedMemories: [],
+    })
+  })
+
+  it('多步链路：第 1 轮文本调用 list → 第 2 轮文本调用 delete → 第 3 轮纯文本总结', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall('list_scheduled_tasks') })
+      .mockResolvedValueOnce({ content: dotsCall('delete_scheduled_task', 'task_id', 'taskaaaa') })
+      .mockResolvedValueOnce({
+        content: '已删除任务 taskaaaa，剩余 2 个任务。',
+        usage: { prompt: 100, completion: 20 },
+      })
+    mockExecuteToolCall
+      .mockResolvedValueOnce({ success: true, message: '✅ 共 3 个任务：taskaaaa、taskbbbb、taskcccc' })
+      .mockResolvedValueOnce({ success: true, message: '✅ 已删除 taskaaaa' })
+
+    const response = await processAIMessage(42, '删掉第一个定时任务', 'text', globalConfig)
+
+    // 两次工具都按恢复出的参数执行
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(2)
+    expect(mockExecuteToolCall).toHaveBeenNthCalledWith(1, 42, 'list_scheduled_tasks', { task_ids: ['taskaaaa', 'taskbbbb'] })
+    expect(mockExecuteToolCall).toHaveBeenNthCalledWith(2, 42, 'delete_scheduled_task', { task_id: 'taskaaaa' })
+
+    // 每轮执行都走现有日志埋点（2 对 start/end）
+    expect(mockLogTool).toHaveBeenCalledTimes(4)
+    expect(mockLogTool.mock.calls[0][0].action).toBe('tool_call_start')
+    expect(mockLogTool.mock.calls[1][0].action).toBe('tool_call_end')
+    expect(mockLogTool.mock.calls[2][0].action).toBe('tool_call_start')
+    expect(mockLogTool.mock.calls[3][0].action).toBe('tool_call_end')
+
+    // 工具结果回传的生成调用绑定了与第一轮相同的工具定义
+    const firstCall = mockCallLLM.mock.calls[0][0]
+    const secondCall = mockCallLLM.mock.calls[1][0]
+    const thirdCall = mockCallLLM.mock.calls[2][0]
+    expect(secondCall.tools).toBeDefined()
+    expect(secondCall.tools).toBe(firstCall.tools)
+
+    // 最终回复为自然语言，无调用文本泄露
+    expect(response.content).toBe('已删除任务 taskaaaa，剩余 2 个任务。')
+    expect(response.content).not.toContain('<dots_function_call>')
+    expect(response.content).not.toContain('<invoke')
+
+    // usage 按轮累计
+    expect(response.usage).toEqual({ prompt: 100, completion: 20 })
+
+    // toolResult 为最后一次执行的工具
+    expect(response.toolResult).toMatchObject({ tool: 'delete_scheduled_task', success: true })
+
+    // 未达上限的生成不注入上限约束指令
+    expect(thirdCall.messages.some((m: { content: string }) => m.content.includes('轮次已达上限'))).toBe(false)
+  })
+
+  it('多步循环的消息数组按 OpenAI 格式逐轮累积（assistant(tool_calls) + tool(result) 配对）', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall('list_scheduled_tasks') })
+      .mockResolvedValueOnce({ content: dotsCall('delete_scheduled_task', 'task_id', 'taskaaaa') })
+      .mockResolvedValueOnce({ content: '已删除任务 taskaaaa。' })
+    mockExecuteToolCall
+      .mockResolvedValueOnce({ success: true, message: '✅ 共 3 个任务' })
+      .mockResolvedValueOnce({ success: true, message: '✅ 已删除 taskaaaa' })
+
+    await processAIMessage(42, '删掉第一个定时任务', 'text', globalConfig)
+
+    // 第 2 次调用：1 条 assistant（携带恢复的 tool_calls）+ 1 条 tool（第 1 轮结果）
+    const call2 = mockCallLLM.mock.calls[1][0]
+    const assistants2 = call2.messages.filter((m: { role: string }) => m.role === 'assistant')
+    const tools2 = call2.messages.filter((m: { role: string }) => m.role === 'tool')
+    expect(assistants2).toHaveLength(1)
+    expect(assistants2[0].tool_calls).toHaveLength(1)
+    expect(assistants2[0].tool_calls[0].function.name).toBe('list_scheduled_tasks')
+    expect(tools2).toHaveLength(1)
+    expect(tools2[0].tool_call_id).toBe(assistants2[0].tool_calls[0].id)
+    expect(tools2[0].content).toBe('✅ 共 3 个任务')
+
+    // 第 3 次调用：累积到 2 条 assistant + 2 条 tool，配对完整
+    const call3 = mockCallLLM.mock.calls[2][0]
+    const assistants3 = call3.messages.filter((m: { role: string }) => m.role === 'assistant')
+    const tools3 = call3.messages.filter((m: { role: string }) => m.role === 'tool')
+    expect(assistants3).toHaveLength(2)
+    expect(assistants3[1].tool_calls[0].function.name).toBe('delete_scheduled_task')
+    expect(tools3).toHaveLength(2)
+    expect(tools3[1].tool_call_id).toBe(assistants3[1].tool_calls[0].id)
+    expect(tools3[1].content).toBe('✅ 已删除 taskaaaa')
+
+    // 首条 system 提示词始终在消息数组最前
+    expect(call3.messages[0].role).toBe('system')
+  })
+
+  it('轮数上限：模型持续返回调用时最多执行 3 次后终止，最终回复来自兜底而非工具结果原文', async () => {
+    // 所有轮次（含上限后的最后一次生成与空内容兜底总结）都返回调用文本
+    mockCallLLM.mockResolvedValue({ content: dotsCall() })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除 2 个任务（工具结果原文）' })
+
+    const response = await processAIMessage(42, '把任务都删掉', 'text', globalConfig)
+
+    // 最多 3 次 executeToolCall
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(3)
+
+    // callLLM：初始 1 + 每轮回传 3 + 空内容兜底总结 1 = 5
+    expect(mockCallLLM).toHaveBeenCalledTimes(5)
+
+    // 第 4 次（上限后的最后一次生成）：不绑定 tools，且带 system 约束指令
+    const cappedCall = mockCallLLM.mock.calls[3][0]
+    expect(cappedCall.tools).toBeUndefined()
+    expect(cappedCall.messages.some((m: { role: string; content: string }) =>
+      m.role === 'system' && m.content.includes('禁止'))).toBe(true)
+
+    // 第 5 次（空内容兜底总结）：同样不绑定 tools，带总结指令
+    const summaryCall = mockCallLLM.mock.calls[4][0]
+    expect(summaryCall.tools).toBeUndefined()
+    expect(summaryCall.messages.some((m: { role: string; content: string }) =>
+      m.role === 'system' && m.content.includes('总结'))).toBe(true)
+
+    // 最终回复是简短兜底文案：不含工具结果原文、不含调用文本
+    expect(response.content).toBe('操作已完成。')
+    expect(response.content).not.toContain('工具结果原文')
+    expect(response.content).not.toContain('<dots_function_call>')
+    expect(response.content).not.toContain('<invoke')
+  })
+
+  it('空内容兜底：最终轮返回空 content 时发起无工具总结调用，不回显工具结果原文', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall() })
+      .mockResolvedValueOnce({ content: '' })
+      .mockResolvedValueOnce({ content: '已为您删除 2 个定时任务。' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除 2 个任务（工具结果原文）' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(1)
+    expect(mockCallLLM).toHaveBeenCalledTimes(3)
+
+    // 总结调用不绑定 tools
+    const summaryCall = mockCallLLM.mock.calls[2][0]
+    expect(summaryCall.tools).toBeUndefined()
+    expect(summaryCall.messages.some((m: { role: string; content: string }) =>
+      m.role === 'system' && m.content.includes('总结'))).toBe(true)
+
+    // 最终回复为总结调用的自然语言
+    expect(response.content).toBe('已为您删除 2 个定时任务。')
+    expect(response.content).not.toContain('工具结果原文')
+  })
+
+  it('空内容兜底：总结调用也失败且工具执行成功时返回成功简短文案', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall() })
+      .mockResolvedValueOnce({ content: '' })
+      .mockResolvedValueOnce({ content: '', error: '总结调用失败' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除 2 个任务（工具结果原文）' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    expect(response.content).toBe('操作已完成。')
+    expect(response.content).not.toContain('工具结果原文')
+  })
+
+  it('空内容兜底：总结调用也失败且工具执行失败时返回失败简短文案', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall() })
+      .mockResolvedValueOnce({ content: '' })
+      .mockResolvedValueOnce({ content: '', error: '总结调用失败' })
+    mockExecuteToolCall.mockResolvedValue({ success: false, message: '删除失败：任务不存在（工具结果原文）' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    expect(response.content).toBe('操作未能完成，请稍后再试。')
+    expect(response.content).not.toContain('删除失败')
+  })
+
+  it('最终回复混入解析失败的调用块时：剥离并以总结兜底，不泄露调用文本', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: dotsCall() })
+      // 二次回复是无法解析出调用的残缺块：剥离后正文为空 → 走总结兜底
+      .mockResolvedValueOnce({ content: '<dots_function_call>\n残缺调用块</dots_function_call>' })
+      .mockResolvedValueOnce({ content: '操作已处理完毕。' })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除' })
+
+    const response = await processAIMessage(42, '删除任务', 'text', globalConfig)
+
+    // 残缺块不会被当作调用执行
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(1)
+    expect(mockCallLLM).toHaveBeenCalledTimes(3)
+    expect(response.content).toBe('操作已处理完毕。')
+    expect(response.content).not.toContain('<dots_function_call>')
+  })
+
+  it('单步回归：一次调用即完成（第二轮返回正常文本），行为与旧版一致', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce(toolCallResponse('call_single', 'get_prompt'))
+      .mockResolvedValueOnce({ content: '最终回复内容', usage: { prompt: 15, completion: 8 } })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 当前无个人提示词' })
+
+    const response = await processAIMessage(42, '我的提示词是什么？', 'text', globalConfig)
+
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(1)
+    expect(mockLogTool).toHaveBeenCalledTimes(2)
+    expect(mockCallLLM).toHaveBeenCalledTimes(2)
+    expect(response.content).toBe('最终回复内容')
+    expect(response.usage).toEqual({ prompt: 15, completion: 8 })
   })
 })

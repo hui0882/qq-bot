@@ -2,15 +2,23 @@
  * 定时任务引擎 - 宕机恢复
  *
  * 启动时执行恢复流程：
- * 1. 扫描 status='running' 的记录 → 标记为 failed
- * 2. 扫描 status='pending' 且 scheduledAt < now 的记录 → 按策略处理
+ * 1. 扫描 status='running' 的记录 → started_at 距今超过执行超时窗口才标 failed
+ *    （刚启动的 running 可能是其他活实例正在执行，保留不动）
+ * 2. 扫描 status='pending' 且 scheduledAt < now 的记录 → 按策略处理；
+ *    宽限窗口内（scheduled_at >= now - graceMs）的 pending 视为即将执行，
+ *    保持 pending 原样入堆，不 skip、不回写 expired；
+ *    超过窗口的按策略处理（skip 策略下单次任务错过即终局：执行记录标 skipped，
+ *    并回写任务 status='expired'，Spec 4.2）
  * 3. 对所有 enabled 任务重新计算下一次执行，填充缓冲
+ *
+ * 另提供 pushOrphanPendingExecutions：周期性巡检 DB 中未入堆的 pending（长驻实例用）。
  */
 
 import type { Task, TaskExecution, MissedPolicy } from './types'
 import {
   findRunningExecutions,
   findMissedExecutions,
+  findPendingExecutions,
   markFailed,
   handleMissedExecution,
   createExecution,
@@ -18,10 +26,45 @@ import {
 } from './processor'
 import { PreFetchBuffer } from './buffer'
 import { normalizeScheduleAtSeconds } from './units'
+import { updateTask } from '../store'
 import { db } from '../../db'
 import { logger } from '../../logger'
 
-// ============ 恢复结果 ============
+// ============ 常量 ============
+
+/**
+ * 恢复宽限窗口下限（毫秒）
+ *
+ * 到点但尚未执行的 pending 不一定是"错过"——引擎 tick 间隔（默认 10s）、
+ * 进程重启瞬间（recovery 在定时器启动前运行）都会造成短暂延迟。
+ * 低于该窗口的 pending 视为即将执行，保持原样入堆，不得误判为 missed。
+ */
+export const DEFAULT_RECOVERY_GRACE_MS = 30_000
+
+/** running 记录恢复判死的默认超时窗口（毫秒），与引擎 executionTimeout 默认值一致 */
+export const DEFAULT_RUNNING_TIMEOUT_MS = 60_000
+
+/**
+ * 计算恢复宽限窗口
+ *
+ * grace = max(30_000, tickInterval * 3)：
+ * tick 间隔越大，到点与实际弹出之间的固有延迟越大，窗口随之放大。
+ *
+ * @param tickIntervalMs - 引擎 tick 间隔（毫秒）
+ */
+export function computeRecoveryGraceMs(tickIntervalMs: number = 10_000): number {
+  return Math.max(DEFAULT_RECOVERY_GRACE_MS, tickIntervalMs * 3)
+}
+
+// ============ 恢复选项与结果 ============
+
+/** 恢复选项 */
+export interface RecoveryOptions {
+  /** 宽限窗口（毫秒）；缺省用 DEFAULT_RECOVERY_GRACE_MS */
+  graceMs?: number
+  /** running 记录判死超时窗口（毫秒）；缺省用 DEFAULT_RUNNING_TIMEOUT_MS */
+  runningTimeoutMs?: number
+}
 
 export interface RecoveryResult {
   /** 已恢复的 running 记录数（标记为 failed） */
@@ -30,6 +73,8 @@ export interface RecoveryResult {
   handledMissed: number
   /** 已跳过的执行数 */
   skipped: number
+  /** 宽限窗口内保留 pending 原样入堆的执行数 */
+  graceKept: number
   /** 已填充到缓冲的 Execution 数 */
   buffered: number
   /** 错误信息 */
@@ -42,47 +87,79 @@ export interface RecoveryResult {
  * 执行宕机恢复
  *
  * 恢复流程：
- * 1. 将所有 running 状态的记录标记为 failed（宕机导致未完成的执行）
- * 2. 将所有 pending 且已过期的记录按策略处理
+ * 1. 将 running 状态的记录按超时窗口处理：started_at 距今超过执行超时才判死
+ *    （标记 failed）；刚启动不久的 running 可能是其他活实例正在执行，保留不动
+ * 2. 将 pending 且已过期的记录按策略处理；宽限窗口内
+ *    （scheduled_at >= now - graceMs）的 pending 视为即将执行，保持 pending
+ *    原样入堆，不得 skip、不得回写 expired
  * 3. 构建预取缓冲，填充各任务的下次执行
  *
  * @param buffer - 预取缓冲实例
  * @param enabledTasks - 所有启用的任务列表
  * @param missedPolicy - 错过执行策略
+ * @param opts - 恢复选项（宽限窗口 / running 超时窗口）
  * @returns 恢复结果统计
  */
 export function recover(
   buffer: PreFetchBuffer,
   enabledTasks: Task[],
-  missedPolicy: MissedPolicy = 'skip'
+  missedPolicy: MissedPolicy = 'skip',
+  opts: RecoveryOptions = {}
 ): RecoveryResult {
   const result: RecoveryResult = {
     recoveredRunning: 0,
     handledMissed: 0,
     skipped: 0,
+    graceKept: 0,
     buffered: 0,
     errors: [],
   }
 
   const now = Date.now()
+  const runningTimeoutMs = opts.runningTimeoutMs ?? DEFAULT_RUNNING_TIMEOUT_MS
+  const graceMs = opts.graceMs ?? DEFAULT_RECOVERY_GRACE_MS
 
   logger.logSystem('CronEngine: recovery_start', {
     enabledTasksCount: enabledTasks.length,
     missedPolicy,
+    graceMs,
+    runningTimeoutMs,
   })
 
-  // Step 1: 恢复 running 状态的记录
+  // Step 1: 恢复 running 状态的记录（带超时窗口保护）
   try {
     const runningExecs = findRunningExecutions()
     for (const exec of runningExecs) {
-      markFailed(exec.id, '引擎宕机导致执行中断', exec.attempts)
-      result.recoveredRunning++
+      // 刚启动的 running（< 超时窗口）可能是其他活实例正在执行，保留不动
+      if (exec.startedAt && now - exec.startedAt < runningTimeoutMs) {
+        logger.logSystem('CronEngine: recovery_running_kept', {
+          executionId: exec.id,
+          taskId: exec.taskId,
+          taskName: exec.taskName,
+          startedAt: exec.startedAt,
+          runningTimeoutMs,
+        })
+        continue
+      }
 
-      logger.logSystem('CronEngine: recovered_running', {
-        executionId: exec.id,
-        taskId: exec.taskId,
-        taskName: exec.taskName,
-      })
+      // markFailed 仅允许 running → failed；changes=0 说明状态已被其他实例改写，保留原状
+      if (markFailed(exec.id, '引擎宕机导致执行中断', exec.attempts)) {
+        result.recoveredRunning++
+
+        logger.logSystem('CronEngine: recovered_running', {
+          executionId: exec.id,
+          taskId: exec.taskId,
+          taskName: exec.taskName,
+        })
+      } else {
+        logger.logSystem('CronEngine: recovery_running_conflict', {
+          executionId: exec.id,
+          taskId: exec.taskId,
+          taskName: exec.taskName,
+          expected: 'running',
+          outcome: 'failed',
+        })
+      }
     }
   } catch (err) {
     const msg = `恢复 running 记录失败: ${err instanceof Error ? err.message : String(err)}`
@@ -90,10 +167,28 @@ export function recover(
     logger.logSystem(msg)
   }
 
-  // Step 2: 处理错过的 pending 记录
+  // Step 2: 处理错过的 pending 记录（带宽限窗口保护）
   try {
     const missedExecs = findMissedExecutions(now)
     for (const exec of missedExecs) {
+      // 宽限窗口内的 pending 视为即将执行：保持 pending 原样入堆，
+      // 不 skip、不回写 expired（修复重启瞬间到点任务被误杀，P0-2）
+      if (exec.scheduledAt >= now - graceMs) {
+        if (!buffer.isFull && !buffer.hasTask(exec.taskId)) {
+          if (buffer.push(exec)) {
+            result.graceKept++
+          }
+        }
+        logger.logSystem('CronEngine: recovery_grace_kept', {
+          executionId: exec.id,
+          taskId: exec.taskId,
+          taskName: exec.taskName,
+          scheduledAt: exec.scheduledAt,
+          graceMs,
+        })
+        continue
+      }
+
       // 查找关联的任务
       const task = enabledTasks.find(t => t.id === exec.taskId)
       if (!task) {
@@ -117,6 +212,19 @@ export function recover(
         policy: missedPolicy,
         newExecutionId: newExecId,
       })
+
+      // 单次任务错过即终局（Spec 4.2）：skip 后未生成新执行 → 回写任务 status='expired'。
+      // interval/cron 任务跳过后仍有下一次，不回写终态。
+      // （skip 策略下 newExecId 为空即执行记录已被 markSkipped 且无后续排期）
+      if (missedPolicy === 'skip' && !newExecId && task.schedule.type === 'oneTime') {
+        updateTask(task.id, { status: 'expired' })
+        logger.logSystem('cron.task_expired', {
+          taskId: task.id,
+          taskName: task.name,
+          userId: task.userId,
+          reason: 'missed_skip',
+        })
+      }
     }
   } catch (err) {
     const msg = `处理错过的执行失败: ${err instanceof Error ? err.message : String(err)}`
@@ -136,6 +244,7 @@ export function recover(
   logger.logSystem('CronEngine: recovery_complete', {
     recoveredRunning: result.recoveredRunning,
     handledMissed: result.handledMissed,
+    graceKept: result.graceKept,
     buffered: result.buffered,
     errors: result.errors.length,
   })
@@ -173,12 +282,34 @@ export function fillBuffer(buffer: PreFetchBuffer, tasks: Task[]): number {
 }
 
 /**
+ * 复查任务在 DB 中是否仍存在且可调度
+ *
+ * 内存缓存仅作加速；入堆前以 DB 为准（P1-B）：
+ * 任务行不存在（已删除）、enabled=0 或 status 为终态（completed/expired）时不可调度。
+ * 已删除/终态的任务不允许再被 refill/push 复活。
+ *
+ * @param taskId - 任务 ID
+ * @returns 是否活跃可调度
+ */
+export function isTaskActiveInDb(taskId: string): boolean {
+  const row = db.prepare(
+    `SELECT enabled, COALESCE(status, '') AS status FROM cron_tasks WHERE id = ?`
+  ).get(taskId) as { enabled: number; status: string } | undefined
+
+  if (!row) return false
+  if (row.enabled !== 1) return false
+  if (row.status === 'completed' || row.status === 'expired') return false
+  return true
+}
+
+/**
  * 为单个任务填充缓冲（注册/更新/手动触发时调用）
  *
  * 与 fillBuffer 的单任务版：
  * 1. 任务已启用且缓冲未满、该任务不在缓冲中
- * 2. 查找该任务最早的 pending Execution，存在则直接入堆
- * 3. 不存在则按调度配置计算下次执行时间并创建 Execution 再入堆
+ * 2. DB 复查任务仍存在且可调度（防已删除/终态任务复活，P1-B）
+ * 3. 查找该任务最早的 pending Execution，存在则直接入堆
+ * 4. 不存在则按调度配置计算下次执行时间并创建 Execution 再入堆
  *
  * @param buffer - 预取缓冲
  * @param task - 任务定义
@@ -187,6 +318,9 @@ export function fillBuffer(buffer: PreFetchBuffer, tasks: Task[]): number {
 export function pushTaskToBuffer(buffer: PreFetchBuffer, task: Task): boolean {
   if (!task.enabled) return false
   if (buffer.isFull || buffer.hasTask(task.id)) return false
+
+  // DB 复查：内存缓存可能过期（任务已被删除/禁用/进入终态）
+  if (!isTaskActiveInDb(task.id)) return false
 
   // 查找是否已有 pending 的 Execution
   let pending = findPendingByTask(task.id)
@@ -201,6 +335,37 @@ export function pushTaskToBuffer(buffer: PreFetchBuffer, task: Task): boolean {
   }
 
   return !!pending && buffer.push(pending)
+}
+
+/**
+ * 巡检 DB 中"无主 pending"并推入缓冲（P0-1 放大器修复）
+ *
+ * finalize 为 interval/cron 任务创建的下一条 pending 写入了 DB，
+ * 但长驻实例的堆顶可能是远期任务，仅在缓冲为空时 refill 会永远捡不到它。
+ * 此函数周期性扫描 task_executions 中所有 pending 记录，
+ * 把尚未入堆且任务仍活跃（DB 复查）的记录推入缓冲。
+ *
+ * @param buffer - 预取缓冲
+ * @returns 成功推入的数量
+ */
+export function pushOrphanPendingExecutions(buffer: PreFetchBuffer): number {
+  let count = 0
+  const pendings = findPendingExecutions()
+
+  for (const exec of pendings) {
+    // 保持缓冲容量上限
+    if (buffer.isFull) break
+    // 去重：该任务已有 Execution 在缓冲中
+    if (buffer.hasTask(exec.taskId)) continue
+    // DB 复查任务仍存在且可调度（已删除/禁用/终态的跳过，不复活）
+    if (!isTaskActiveInDb(exec.taskId)) continue
+
+    if (buffer.push(exec)) {
+      count++
+    }
+  }
+
+  return count
 }
 
 /**
@@ -330,7 +495,8 @@ function calculateNextCronTime(expression: string, afterSec: number): number {
 
   const [minuteF, hourF, domF, monthF, dowF] = fields
 
-  let candidate = afterSec + 60
+  // 先对齐到下一个整分钟再逐分搜索（抹掉秒级尾差，P2）
+  let candidate = afterSec - (afterSec % 60) + 60
   const maxSearch = afterSec + 366 * 86400 // 最多搜索一年
 
   while (candidate < maxSearch) {

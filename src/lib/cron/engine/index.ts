@@ -23,6 +23,17 @@ export { CronEngine, getCronEngine } from './scheduler'
 // 单位换算工具
 export { normalizeScheduleAtSeconds } from './units'
 
+// 数据库行转 Task（共享）
+export { rowToEngineTask } from './row-to-task'
+export type { CronTaskDbRow } from './row-to-task'
+
+// 执行后收尾
+export { finalizeExecution } from './finalize'
+export type { FinalizeOptions } from './finalize'
+
+// 执行器
+export { executeTask, buildAIContext } from './executor'
+
 // 处理器函数导出
 export {
   casRunning,

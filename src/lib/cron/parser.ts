@@ -308,7 +308,143 @@ function calculateNextCron(task: CronTask, now: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Cron 表达式转可读文本
+// 6. 时间平移（批量 time_shift 支撑）
+// ---------------------------------------------------------------------------
+
+/** 时间平移结果：成功返回写回的调度字段，失败返回原因 */
+export type TimeShiftResult =
+  | { ok: true; scheduleAt?: number; scheduleCron?: string }
+  | { ok: false; reason: string }
+
+/** 时间平移字符串的单位到秒映射（格式：^[+-]\d+[mhd]$） */
+const TIME_SHIFT_UNITS: Record<string, number> = {
+  m: 60,
+  h: 3600,
+  d: 86400,
+}
+
+/**
+ * 解析时间平移字符串为秒数。
+ *
+ * 支持格式：`+30m` / `-1h` / `+1d`（正负号 + 整数 + 单位 m/h/d）。
+ *
+ * @param shift - 时间平移字符串
+ * @returns 秒数（负号表示向前平移）；格式非法返回 null
+ */
+export function parseTimeShiftSeconds(shift: string): number | null {
+  const match = shift.trim().match(/^([+-])(\d+)([mhd])$/);
+  if (!match) {
+    return null;
+  }
+  const value = parseInt(match[2], 10) * TIME_SHIFT_UNITS[match[3]];
+  return match[1] === '-' ? -value : value;
+}
+
+/**
+ * 对调度配置应用时间平移（批量 batch_update 的 time_shift 参数）。
+ *
+ * 规则：
+ * - every（间隔）任务：不支持平移
+ * - at（单次）任务：目标时刻整体平移；平移后已过当前时间则失败
+ * - cron 任务：仅当时/分字段为纯数字或逗号数字列表时支持，
+ *   日内分钟数 = (h*60+m+shiftMin+1440) % 1440 回绕，dom/month/dow 不变；
+ *   时/分字段含步进、范围 `-` 或星号通配时视为过复杂，拒绝平移
+ *
+ * @param input    - 当前调度配置（scheduleType + 专属字段）
+ * @param shiftSec - 平移秒数（正为向后，负为向前）
+ */
+export function applyTimeShift(
+  input: { scheduleType: 'at' | 'every' | 'cron'; scheduleAt?: number; scheduleCron?: string },
+  shiftSec: number,
+): TimeShiftResult {
+  if (!Number.isFinite(shiftSec)) {
+    return { ok: false, reason: '无效的时间平移量' };
+  }
+
+  switch (input.scheduleType) {
+    case 'every':
+      return { ok: false, reason: '间隔任务不支持时间平移' };
+
+    case 'at': {
+      if (input.scheduleAt == null) {
+        return { ok: false, reason: '任务缺少执行时间，无法平移' };
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const shifted = input.scheduleAt + Math.round(shiftSec);
+      if (shifted <= nowSec) {
+        return { ok: false, reason: '平移后时间已过' };
+      }
+      return { ok: true, scheduleAt: shifted };
+    }
+
+    case 'cron': {
+      if (!input.scheduleCron) {
+        return { ok: false, reason: '任务缺少 cron 表达式，无法平移' };
+      }
+      return shiftCronExpression(input.scheduleCron, Math.round(shiftSec / 60));
+    }
+
+    default:
+      return { ok: false, reason: `未知的调度类型: ${input.scheduleType}` };
+  }
+}
+
+/**
+ * 平移 cron 表达式的日内时分（分钟级），dom/month/dow 字段保持不变。
+ *
+ * 平移后若"分钟集合 × 小时集合"的笛卡尔积无法恰好还原平移结果
+ * （如逗号列表平移后产生交叉膨胀），同样视为过复杂并拒绝，
+ * 避免平移改变任务的触发语义。
+ */
+function shiftCronExpression(expression: string, shiftMin: number): TimeShiftResult {
+  const fields = expression.trim().split(/\s+/);
+  if (fields.length !== 5) {
+    return { ok: false, reason: 'cron 表达式过复杂，无法平移' };
+  }
+
+  const [minuteField, hourField, dom, month, dow] = fields;
+
+  // 时/分字段必须是纯数字或逗号数字列表（*/N、范围、* 均不支持）
+  const isNumericList = (field: string) => /^\d+(,\d+)*$/.test(field);
+  if (!isNumericList(minuteField) || !isNumericList(hourField)) {
+    return { ok: false, reason: 'cron 表达式过复杂，无法平移' };
+  }
+
+  const minutes = minuteField.split(',').map(Number);
+  const hours = hourField.split(',').map(Number);
+  if (
+    minutes.some((m) => m < 0 || m > 59) ||
+    hours.some((h) => h < 0 || h > 23)
+  ) {
+    return { ok: false, reason: 'cron 表达式过复杂，无法平移' };
+  }
+
+  // 平移后的日内分钟集合（mod 1440 跨日回绕）
+  const shifted = new Set<number>();
+  for (const h of hours) {
+    for (const m of minutes) {
+      shifted.add(((h * 60 + m + shiftMin) % 1440 + 1440) % 1440);
+    }
+  }
+
+  // 反解为 分钟/小时 字段，并校验笛卡尔积恰好等于平移结果（不膨胀触发点）
+  const newMinutes = new Set<number>();
+  const newHours = new Set<number>();
+  for (const d of shifted) {
+    newMinutes.add(d % 60);
+    newHours.add(Math.floor(d / 60));
+  }
+  if (newMinutes.size * newHours.size !== shifted.size) {
+    return { ok: false, reason: 'cron 表达式过复杂，无法平移' };
+  }
+
+  const minuteStr = [...newMinutes].sort((a, b) => a - b).join(',');
+  const hourStr = [...newHours].sort((a, b) => a - b).join(',');
+  return { ok: true, scheduleCron: `${minuteStr} ${hourStr} ${dom} ${month} ${dow}` };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cron 表达式转可读文本
 // ---------------------------------------------------------------------------
 
 /**
