@@ -2,12 +2,12 @@
  * 定时任务引擎 - 执行器（新架构）
  *
  * 负责执行 TaskExecution：构建 AI 上下文 → 调用 AI → 发送结果给用户。
- * 支持多层重试机制、超时控制、静默标记。
+ * 支持超时控制、静默标记、消息发送重试。
  *
- * 与旧 executor.ts 的区别：
- * - 接受 TaskExecution 而非 CronTask
- * - 直接更新 task_executions 表，而非 cron_logs
- * - 不依赖旧的 store 函数（addTaskLog 等）
+ * 重试边界（P9 修复）：
+ * - LLM 调用重试已收口在 callLLM 内部（首次 + 5 次指数退避），执行器不再套一层
+ * - 执行器只保留消息发送层重试（SEND_MAX_RETRIES）
+ * - LLM 最终失败直接抛出，本次 Execution 判为失败，由 finalize 统一收尾
  */
 
 import type { TaskExecution, ExecutionResult } from './types'
@@ -15,6 +15,7 @@ import { configManager } from '../../config'
 import { napcatWS } from '../../napcat-ws'
 import { logger } from '../../logger'
 import { callLLM } from '../../ai/llm-client'
+import { extractTextToolCalls } from '../../ai/tool-call-recovery'
 import { getUserAIConfig } from '../../db/queries/ai'
 import { textToSpeech } from '../../tts'
 import { readFileSync, unlinkSync } from 'fs'
@@ -23,12 +24,6 @@ import { readFileSync, unlinkSync } from 'fs'
 
 /** 默认执行超时时间（毫秒） */
 const DEFAULT_TIMEOUT = 60_000
-
-/** 任务级别最大重试次数（加上首次执行共 3 次） */
-const MAX_RETRIES = 2
-
-/** API 调用级别最大重试次数 */
-const API_MAX_RETRIES = 3
 
 /** 消息发送级别最大重试次数 */
 const SEND_MAX_RETRIES = 3
@@ -50,11 +45,6 @@ const RETRYABLE_ERRORS = [
   'socket hang up',
   'network',
   'timeout',
-  '429',  // Too Many Requests
-  '500',  // Internal Server Error
-  '502',  // Bad Gateway
-  '503',  // Service Unavailable
-  '504',  // Gateway Timeout
 ]
 
 // ============ 工具函数 ============
@@ -67,7 +57,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * 判断错误是否可重试
+ * 判断错误是否可重试（仅用于消息发送层）
  */
 function isRetryableError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
@@ -77,9 +67,9 @@ function isRetryableError(error: unknown): boolean {
 }
 
 /**
- * 通用重试包装器
+ * 消息发送重试包装器
  */
-async function withRetry<T>(
+async function withSendRetry<T>(
   fn: () => Promise<T>,
   maxRetries: number,
   name: string,
@@ -127,93 +117,108 @@ async function withRetry<T>(
  * 执行定时任务（新架构）
  *
  * 流程：
- * 1. 构建 AI 上下文
- * 2. 调用 AI（带超时和重试）
+ * 1. 构建 AI 上下文（注入系统时间与任务元信息）
+ * 2. 调用 AI（超时控制；重试由 callLLM 内部统一处理）
+ * 2.5 剥离文本工具调用块（防泄露；剥离后正文为空视为静默不发送）
  * 3. 检查静默标记
- * 4. 发送结果给用户（带重试）
+ * 4. 发送结果给用户（带独立重试）
  * 5. 返回执行结果
+ *
+ * LLM 最终失败（含 429 限流）直接抛出 → 返回 failed 结果，
+ * rateLimited 标记随结果传递给 finalize（用于失败通知文案）。
  */
 export async function executeTask(exec: TaskExecution): Promise<ExecutionResult> {
   const startTime = Date.now()
-  let lastError: string | undefined
-  let result: ExecutionResult | undefined
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      logger.logSystem('CronEngine.Executor: attempt', {
+  try {
+    logger.logSystem('CronEngine.Executor: start', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+    })
+
+    // 1. 构建 AI 上下文
+    const context = buildAIContext(exec)
+
+    // 2. 调用 AI（重试在 callLLM 内部）
+    const timeout = context.timeout || DEFAULT_TIMEOUT
+    const response = await callAIWithTimeout(context, timeout)
+
+    // 2.5 剥离文本工具调用块（部分模型把 tool_calls 以 <dots_function_call>
+    // 文本形式输出在 content 中；cron 场景不做恢复执行，只保证垃圾文本不出站）
+    const { cleanedContent, toolCalls } = extractTextToolCalls(response)
+
+    if (cleanedContent.length === 0) {
+      // 剥离后正文为空 → 视为静默：不发送消息，执行仍算成功
+      logger.logSystem('CronEngine.Executor: toolcall_only_response', {
         executionId: exec.id,
         taskId: exec.taskId,
         taskName: exec.taskName,
-        attempt: attempt + 1,
-        maxAttempts: MAX_RETRIES + 1,
+        rawLength: response.length,
+        recoveredToolCalls: toolCalls.length,
       })
-
-      // 1. 构建 AI 上下文
-      const context = buildAIContext(exec)
-
-      // 2. 调用 AI（带独立重试）
-      const timeout = context.timeout || DEFAULT_TIMEOUT
-      const response = await callAIWithRetry(context, timeout, exec)
-
-      // 3. 检查静默标记并发送结果（带独立重试）
-      const silent = isSilentResponse(response)
-      await sendResultWithRetry(exec, response, silent)
 
       const duration = Date.now() - startTime
       logger.logSystem('CronEngine.Executor: success', {
         executionId: exec.id,
         taskId: exec.taskId,
         taskName: exec.taskName,
-        attempts: attempt + 1,
+        attempts: 1,
         duration,
-        silent,
+        silent: true,
       })
 
-      result = {
+      return {
         status: 'success',
-        result: response,
+        result: cleanedContent,
         duration,
-        attempts: attempt + 1,
-      }
-
-      return result
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-
-      logger.logSystem('CronEngine.Executor: attempt_failed', {
-        executionId: exec.id,
-        taskId: exec.taskId,
-        taskName: exec.taskName,
-        attempt: attempt + 1,
-        error: lastError,
-      })
-
-      // 如果还有重试机会，等待后重试
-      if (attempt < MAX_RETRIES) {
-        const delay = RETRY_BASE_DELAY * (attempt + 1)
-        await sleep(delay)
+        attempts: 1,
       }
     }
+
+    // 3. 检查静默标记并发送结果（带独立重试）
+    const silent = isSilentResponse(cleanedContent)
+    await sendResultWithRetry(exec, cleanedContent, silent)
+
+    const duration = Date.now() - startTime
+    logger.logSystem('CronEngine.Executor: success', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      attempts: 1,
+      duration,
+      silent,
+    })
+
+    return {
+      status: 'success',
+      result: cleanedContent,
+      duration,
+      attempts: 1,
+    }
+  } catch (error) {
+    const lastError = error instanceof Error ? error.message : String(error)
+    const rateLimited = (error as { rateLimited?: boolean } | null)?.rateLimited === true
+
+    const duration = Date.now() - startTime
+    logger.logSystem('CronEngine.Executor: failed', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      attempts: 1,
+      duration,
+      error: lastError,
+      rateLimited: rateLimited || undefined,
+    })
+
+    return {
+      status: 'failed',
+      error: lastError,
+      duration,
+      attempts: 1,
+      rateLimited: rateLimited || undefined,
+    }
   }
-
-  // 所有重试都失败
-  const duration = Date.now() - startTime
-  logger.logSystem('CronEngine.Executor: all_attempts_failed', {
-    executionId: exec.id,
-    taskId: exec.taskId,
-    taskName: exec.taskName,
-    attempts: MAX_RETRIES + 1,
-    error: lastError,
-  })
-
-  result = {
-    status: 'failed',
-    error: lastError,
-    duration,
-    attempts: MAX_RETRIES + 1,
-  }
-
-  return result
 }
 
 // ============ AI 调用 ============
@@ -230,8 +235,12 @@ interface AIContext {
 
 /**
  * 构建 AI 上下文
+ *
+ * 在通用定时任务指令之外注入（P8 修复）：
+ * - 当前系统时间：让模型知道"现在几点"，时间计算以此为基准
+ * - 任务元信息：任务名、调度类型、计划执行时间
  */
-function buildAIContext(exec: TaskExecution): AIContext {
+export function buildAIContext(exec: TaskExecution): AIContext {
   const config = configManager.getConfig()
   const globalSystemPrompt = config.ai?.systemPrompt || '你是一个友好、有帮助的 AI 助手。请用中文回复。'
 
@@ -254,6 +263,14 @@ function buildAIContext(exec: TaskExecution): AIContext {
     '4. 如果有重要信息需要告知用户，正常回复内容',
   ]
 
+  // 注入系统时间与任务元信息
+  const now = new Date()
+  systemParts.push(
+    '',
+    `[系统时间: ${now.toLocaleString('zh-CN')}]`,
+    `[任务: ${exec.taskName} | 类型: ${exec.scheduleType} | 计划执行: ${new Date(exec.scheduledAt).toLocaleString('zh-CN')}]`,
+  )
+
   return {
     systemPrompt: systemParts.join('\n'),
     userId: exec.userId,
@@ -263,23 +280,10 @@ function buildAIContext(exec: TaskExecution): AIContext {
 }
 
 /**
- * 调用 AI（带独立重试）
- */
-async function callAIWithRetry(
-  context: AIContext,
-  timeout: number,
-  exec: TaskExecution,
-): Promise<string> {
-  return withRetry(
-    () => callAIWithTimeout(context, timeout),
-    API_MAX_RETRIES,
-    'CronAI',
-    { executionId: exec.id, taskId: exec.taskId, taskName: exec.taskName },
-  )
-}
-
-/**
  * 调用 AI（带超时控制）
+ *
+ * 直接调用 callLLM（重试已在 client 内统一处理）。
+ * LLM 最终失败时抛出错误；429 限流时错误对象携带 rateLimited 标记。
  */
 async function callAIWithTimeout(
   context: AIContext,
@@ -324,7 +328,11 @@ async function callAIWithTimeout(
   )
 
   if (result.error) {
-    throw new Error(result.error)
+    const err = new Error(result.error)
+    if (result.rateLimited) {
+      (err as Error & { rateLimited?: boolean }).rateLimited = true
+    }
+    throw err
   }
 
   if (!result.content) {
@@ -362,7 +370,7 @@ async function sendResultWithRetry(
     ? `✅ 定时任务「${exec.taskName}」已执行完成`
     : response
 
-  return withRetry(
+  return withSendRetry(
     () => sendToUser(exec.userId, content, exec.outputFormat),
     SEND_MAX_RETRIES,
     'CronSend',

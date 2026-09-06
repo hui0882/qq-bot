@@ -8,10 +8,12 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { parseSchedule } from '@/lib/cron/parser'
-import { getCronEngine, normalizeScheduleAtSeconds } from '@/lib/cron/engine'
+import { getCronEngine } from '@/lib/cron/engine'
+import { rowToEngineTask } from '@/lib/cron/engine/row-to-task'
 import { createExecution } from '@/lib/cron/engine/processor'
 import { computeNextExecutionTime } from '@/lib/cron/engine/processor'
 import type { Task, ScheduleConfig } from '@/lib/cron/engine/types'
+import type { CronTaskDbRow } from '@/lib/cron/engine/row-to-task'
 
 /**
  * GET /api/cron-engine/tasks
@@ -28,61 +30,15 @@ export async function GET(request: Request) {
     if (userId) {
       const rows = db.prepare(`
         SELECT * FROM cron_tasks WHERE user_id = ? ORDER BY created_at DESC
-      `).all(userId) as Array<{
-        id: string
-        user_id: string
-        name: string
-        description: string | null
-        schedule_raw: string
-        schedule_type: string
-        schedule_cron: string | null
-        schedule_interval: number | null
-        schedule_at: number | null
-        end_time: number | null
-        prompt: string
-        tools: string | null
-        output_format: string
-        enabled: number
-        next_run_at: number | null
-        last_run_at: number | null
-        last_run_status: string | null
-        last_run_error: string | null
-        run_count: number
-        silent: number
-        created_at: number
-        updated_at: number
-      }>
+      `).all(userId) as CronTaskDbRow[]
 
-      tasks = rows.map(rowToTask)
+      tasks = rows.map(rowToEngineTask)
     } else {
       const rows = db.prepare(`
         SELECT * FROM cron_tasks ORDER BY created_at DESC
-      `).all() as Array<{
-        id: string
-        user_id: string
-        name: string
-        description: string | null
-        schedule_raw: string
-        schedule_type: string
-        schedule_cron: string | null
-        schedule_interval: number | null
-        schedule_at: number | null
-        end_time: number | null
-        prompt: string
-        tools: string | null
-        output_format: string
-        enabled: number
-        next_run_at: number | null
-        last_run_at: number | null
-        last_run_status: string | null
-        last_run_error: string | null
-        run_count: number
-        silent: number
-        created_at: number
-        updated_at: number
-      }>
+      `).all() as CronTaskDbRow[]
 
-      tasks = rows.map(rowToTask)
+      tasks = rows.map(rowToEngineTask)
     }
 
     return NextResponse.json({
@@ -201,78 +157,6 @@ export async function POST(request: Request) {
 }
 
 // ============ 辅助函数 ============
-
-/**
- * 数据库行转 Task
- */
-function rowToTask(row: {
-  id: string
-  user_id: string
-  name: string
-  description: string | null
-  schedule_raw: string
-  schedule_type: string
-  schedule_cron: string | null
-  schedule_interval: number | null
-  schedule_at: number | null
-  end_time: number | null
-  prompt: string
-  tools: string | null
-  output_format: string
-  enabled: number
-  next_run_at: number | null
-  last_run_at: number | null
-  last_run_status: string | null
-  last_run_error: string | null
-  run_count: number
-  silent: number
-  created_at: number
-  updated_at: number
-}): Task {
-  const scheduleAtSeconds = normalizeScheduleAtSeconds(row.schedule_at)
-
-  let schedule: ScheduleConfig
-
-  switch (row.schedule_type) {
-    case 'at':
-      schedule = { type: 'oneTime', at: scheduleAtSeconds }
-      break
-    case 'every':
-      schedule = { type: 'interval', interval: row.schedule_interval || undefined }
-      break
-    case 'cron':
-    default:
-      schedule = { type: 'cron', expression: row.schedule_cron || row.schedule_raw }
-      break
-  }
-
-  return {
-    id: row.id,
-    userId: row.user_id,
-    name: row.name,
-    description: row.description || undefined,
-    schedule,
-    scheduleRaw: row.schedule_raw,
-    prompt: row.prompt,
-    tools: row.tools ? JSON.parse(row.tools) : undefined,
-    outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-    enabled: row.enabled === 1,
-    endTime: row.end_time || undefined,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    // ===== 旧字段（前端消费，单位对齐：时间戳一律毫秒） =====
-    scheduleType: row.schedule_type as 'at' | 'every' | 'cron',
-    scheduleCron: row.schedule_cron || undefined,
-    scheduleInterval: row.schedule_interval || undefined,
-    scheduleAt: scheduleAtSeconds ? scheduleAtSeconds * 1000 : undefined,
-    nextRunAt: row.next_run_at || undefined,
-    lastRunAt: row.last_run_at || undefined,
-    lastRunStatus: row.last_run_status || undefined,
-    lastRunError: row.last_run_error || undefined,
-    runCount: row.run_count || 0,
-    silent: row.silent === 1,
-  }
-}
 
 /**
  * 旧格式调度解析结果转新格式

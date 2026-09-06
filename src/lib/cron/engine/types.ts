@@ -99,6 +99,8 @@ export interface Task {
   outputFormat: 'text' | 'voice'
   /** 是否启用 */
   enabled: boolean
+  /** 系统终态（completed=单次执行完成 / expired=过期），缺省=进行中；与 enabled 正交 */
+  status?: 'completed' | 'expired'
   /** 截止时间（毫秒），interval 类型可选 */
   endTime?: number
   /** 创建时间戳（毫秒） */
@@ -223,4 +225,6 @@ export interface ExecutionResult {
   duration: number
   /** 尝试次数 */
   attempts: number
+  /** 限流标记：LLM 调用重试耗尽且最后错误为 429 时为 true，用于失败通知的友好文案 */
+  rateLimited?: boolean
 }

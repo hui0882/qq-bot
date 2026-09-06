@@ -1,15 +1,19 @@
 /**
  * 定时任务引擎 API - 手动触发任务
  *
- * POST /api/cron-engine/tasks/[id]/run - 手动触发执行
+ * POST /api/cron-engine/tasks/[id]/run - 手动立即执行
+ *
+ * 执行链路与新引擎统一（执行器统一收口）：
+ * 创建 pending Execution → CAS 抢占 → executeTask（共享执行器）→
+ * finalizeExecution（manualRun: true，仅同步 last_run_* 与 run_count，
+ * 不改任务状态、不改调度、不推送失败通知）
  */
 
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { createExecution } from '@/lib/cron/engine/processor'
-import { computeNextExecutionTime } from '@/lib/cron/engine/processor'
-import { normalizeScheduleAtSeconds } from '@/lib/cron/engine'
-import { executeTask as executeLegacyTask } from '@/lib/cron/executor'
+import { createExecution, getExecution, casRunning } from '@/lib/cron/engine/processor'
+import { executeTask, finalizeExecution, rowToEngineTask } from '@/lib/cron/engine'
+import type { CronTaskDbRow } from '@/lib/cron/engine/row-to-task'
 
 interface RouteParams {
   params: Promise<{ id: string }>
@@ -26,138 +30,69 @@ export async function POST(request: Request, { params }: RouteParams) {
 
     const row = db.prepare(`
       SELECT * FROM cron_tasks WHERE id = ?
-    `).get(id) as {
-      id: string
-      user_id: string
-      name: string
-      description: string | null
-      schedule_raw: string
-      schedule_type: string
-      schedule_cron: string | null
-      schedule_interval: number | null
-      schedule_at: number | null
-      prompt: string
-      tools: string | null
-      output_format: string
-      enabled: number
-      created_at: number
-      updated_at: number
-    } | undefined
+    `).get(id) as CronTaskDbRow | undefined
 
     if (!row) {
       return NextResponse.json({ success: false, message: '任务不存在' }, { status: 404 })
     }
 
+    const task = rowToEngineTask(row)
     const now = Date.now()
 
-    // 创建即时执行的 Execution
+    // 创建即时执行的 Execution（pending）
     const execId = createExecution({
       taskId: row.id,
       userId: row.user_id,
       scheduledAt: now,
-      status: 'running',
-      scheduleType: row.schedule_type as 'oneTime' | 'interval' | 'cron',
+      status: 'pending',
+      scheduleType: task.schedule.type,
       taskName: row.name,
       prompt: row.prompt,
       tools: row.tools || undefined,
       outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-      attempts: 1,
+      attempts: 0,
       maxRetries: 2,
     })
 
-    // 构建 CronTask 执行
-    const cronTask = {
-      id: row.id,
-      userId: row.user_id,
-      name: row.name,
-      description: row.description || undefined,
-      scheduleRaw: row.schedule_raw,
-      scheduleType: row.schedule_type as 'at' | 'every' | 'cron',
-      scheduleCron: row.schedule_cron || undefined,
-      scheduleInterval: row.schedule_interval || undefined,
-      scheduleAt: normalizeScheduleAtSeconds(row.schedule_at),
-      prompt: row.prompt,
-      tools: row.tools ? JSON.parse(row.tools) : undefined,
-      outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-      enabled: true,
-      repeat: true,
-      nextRunAt: undefined,
-      lastRunAt: undefined,
-      lastRunStatus: undefined,
-      lastRunError: undefined,
-      runCount: 0,
-      silent: false,
-      retryCount: 0,
-      createdAt: row.created_at,
-      updatedAt: now,
-    }
-
-    try {
-      const result = await executeLegacyTask(cronTask)
-
-      if (result.status === 'success') {
-        db.prepare(`
-          UPDATE task_executions
-          SET status = 'success', result = ?, duration = ?, completed_at = ?
-          WHERE id = ?
-        `).run(result.result || '', result.duration, now, execId)
-      } else {
-        db.prepare(`
-          UPDATE task_executions
-          SET status = 'failed', error = ?, completed_at = ?
-          WHERE id = ?
-        `).run(result.error || '未知错误', now, execId)
-      }
-
-      // 计算下次执行时间
-      const nextTime = computeNextExecutionTime(
-        {
-          id: row.id,
-          userId: row.user_id,
-          name: row.name,
-          description: row.description || undefined,
-          schedule: {
-            type: row.schedule_type === 'at' ? 'oneTime' : row.schedule_type === 'every' ? 'interval' : 'cron',
-            expression: row.schedule_cron || undefined,
-            interval: row.schedule_interval || undefined,
-            at: normalizeScheduleAtSeconds(row.schedule_at),
-          },
-          scheduleRaw: row.schedule_raw,
-          prompt: row.prompt,
-          tools: row.tools ? JSON.parse(row.tools) : undefined,
-          outputFormat: (row.output_format as 'text' | 'voice') || 'text',
-          enabled: true,
-          createdAt: row.created_at,
-          updatedAt: now,
-        },
-        now
+    // CAS 抢占 pending → running（与新引擎状态机一致）
+    if (!casRunning(execId, now)) {
+      return NextResponse.json(
+        { success: false, message: '任务执行记录抢占失败，请重试' },
+        { status: 500 },
       )
-
-      return NextResponse.json({
-        success: true,
-        data: {
-          executionId: execId,
-          status: result.status,
-          result: result.result,
-          error: result.error,
-          duration: result.duration,
-          nextExecutionAt: nextTime,
-        },
-        message: '任务执行完成',
-      })
-    } catch (execError) {
-      const errorMessage = execError instanceof Error ? execError.message : String(execError)
-      db.prepare(`
-        UPDATE task_executions
-        SET status = 'failed', error = ?, completed_at = ?
-        WHERE id = ?
-      `).run(errorMessage, Date.now(), execId)
-
-      return NextResponse.json({
-        success: false,
-        message: `执行失败: ${errorMessage}`,
-      }, { status: 500 })
     }
+
+    const exec = getExecution(execId)
+    if (!exec) {
+      return NextResponse.json(
+        { success: false, message: '执行记录创建失败' },
+        { status: 500 },
+      )
+    }
+
+    // 执行（LLM 重试已收口在 callLLM 内部）
+    const result = await executeTask(exec)
+
+    // 手动执行收尾：仅同步 last_run_*/run_count，不改状态、不改调度、不推送
+    await finalizeExecution(task, exec, result, 2, { manualRun: true })
+
+    // 任务的下次执行时间（手动执行不改变调度，原样返回）
+    const latest = db.prepare('SELECT next_run_at FROM cron_tasks WHERE id = ?').get(id) as
+      | { next_run_at: number | null }
+      | undefined
+
+    return NextResponse.json({
+      success: true,
+      data: {
+        executionId: execId,
+        status: result.status,
+        result: result.result,
+        error: result.error,
+        duration: result.duration,
+        nextExecutionAt: latest?.next_run_at ?? null,
+      },
+      message: '任务执行完成',
+    })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return NextResponse.json({ success: false, message }, { status: 500 })

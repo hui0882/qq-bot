@@ -178,6 +178,90 @@ describe('Memory Manager', () => {
     })
   })
 
+  describe('历史消息时间戳渲染（spec 5.6 / TC-MEM）', () => {
+    /** 按本地时间构造期望前缀 [MM-DD HH:mm] */
+    const expectedPrefix = (created_at: number): string => {
+      const d = new Date(created_at)
+      const p = (n: number) => String(n).padStart(2, '0')
+      return `[${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}] `
+    }
+    /** 固定本地时间戳（避免时区/当前时间干扰） */
+    const localTs = (month: number, day: number, h: number, m: number) =>
+      new Date(2026, month - 1, day, h, m, 0).getTime()
+
+    const msg = (id: number, role: 'user' | 'assistant', content: string, created_at: number) => ({
+      id, user_id: 'user1', role, content, intent: null, created_at, processed: 0,
+    })
+
+    it('TC-MEM-001: 历史消息每条带 [MM-DD HH:mm] 前缀，role 不变', () => {
+      const t1 = localTs(9, 5, 10, 30)
+      mockGetRecentMessages.mockReturnValue([
+        msg(1, 'user', '你好', t1),
+      ])
+      mockGetProfiles.mockReturnValue([])
+      mockGetSummary.mockReturnValue(null)
+      mockGetEntries.mockReturnValue([])
+
+      const context = memoryManager.buildContext('user1', undefined, 3)
+
+      expect(context.recentMessages).toHaveLength(1)
+      expect(context.recentMessages[0].content).toBe(`${expectedPrefix(t1)}你好`)
+      expect(context.recentMessages[0].role).toBe('user')
+    })
+
+    it('TC-MEM-002: 跨天消息各取各自 created_at 的时间戳', () => {
+      const t1 = localTs(9, 4, 23, 50)
+      const t2 = localTs(9, 5, 8, 0)
+      mockGetRecentMessages.mockReturnValue([
+        msg(1, 'user', '晚安', t1),
+        msg(2, 'assistant', '早上好', t2),
+      ])
+      mockGetProfiles.mockReturnValue([])
+      mockGetSummary.mockReturnValue(null)
+      mockGetEntries.mockReturnValue([])
+
+      const context = memoryManager.buildContext('user1', undefined, 3)
+
+      expect(context.recentMessages[0].content).toBe(`${expectedPrefix(t1)}晚安`)
+      expect(context.recentMessages[0].content).toContain('[09-04 23:50]')
+      expect(context.recentMessages[1].content).toBe(`${expectedPrefix(t2)}早上好`)
+      expect(context.recentMessages[1].content).toContain('[09-05 08:00]')
+    })
+
+    it('TC-MEM-003: 恰好 recentLimit 轮（6 条）消息全部带时间戳返回', () => {
+      const messages = Array.from({ length: 6 }, (_, i) =>
+        msg(i + 1, i % 2 === 0 ? 'user' : 'assistant', `消息${i + 1}`, localTs(9, 5, 9, i)))
+      mockGetRecentMessages.mockReturnValue(messages)
+      mockGetProfiles.mockReturnValue([])
+      mockGetSummary.mockReturnValue(null)
+      mockGetEntries.mockReturnValue([])
+
+      const context = memoryManager.buildContext('user1', undefined, 3)
+
+      expect(context.recentMessages).toHaveLength(6)
+      for (let i = 0; i < 6; i++) {
+        expect(context.recentMessages[i].content).toMatch(/^\[\d{2}-\d{2} \d{2}:\d{2}\] /)
+      }
+    })
+
+    it('TC-MEM-004: created_at 为 0/缺失的旧数据不加前缀、不崩溃', () => {
+      mockGetRecentMessages.mockReturnValue([
+        msg(1, 'user', '旧消息零', 0),
+        msg(2, 'assistant', '旧消息缺失', undefined as unknown as number),
+      ])
+      mockGetProfiles.mockReturnValue([])
+      mockGetSummary.mockReturnValue(null)
+      mockGetEntries.mockReturnValue([])
+
+      const context = memoryManager.buildContext('user1', undefined, 3)
+
+      expect(context.recentMessages[0].content).toBe('旧消息零')
+      expect(context.recentMessages[1].content).toBe('旧消息缺失')
+      expect(context.recentMessages[0].role).toBe('user')
+      expect(context.recentMessages[1].role).toBe('assistant')
+    })
+  })
+
   describe('saveConversation', () => {
     it('应该保存对话到数据库', () => {
       memoryManager.saveConversation('user1', '你好', '你好！')

@@ -61,6 +61,8 @@ export interface LLMResponse {
   }
   finishReason?: string
   error?: string
+  /** 限流标记：重试耗尽时最后一次错误为 HTTP 429 时为 true，调用方据此展示友好文案 */
+  rateLimited?: boolean
   /** LLM 返回的原始工具调用 */
   toolCalls?: ToolCallMessage[]
   /** 工具执行结果（用于日志和回复） */

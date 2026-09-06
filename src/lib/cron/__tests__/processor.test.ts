@@ -28,7 +28,8 @@ vi.mock('../../logger', () => ({
   },
 }))
 
-import { computeNextExecutionTime, casRunning } from '../engine/processor'
+import { computeNextExecutionTime, casRunning, markSuccess, markFailed } from '../engine/processor'
+import { db } from '../../db'
 import type { Task } from '../engine/types'
 
 // ---------------------------------------------------------------------------
@@ -276,5 +277,59 @@ describe('casRunning', () => {
 
     const result = casRunning('exec-id', Date.now())
     expect(result).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 终态保护与整分对齐（TC-ENGINE-011 / 013）
+// ---------------------------------------------------------------------------
+
+describe('markSuccess / markFailed 终态保护（TC-ENGINE-011）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('markSuccess 的 UPDATE 带 status=running 条件，非 running 记录（changes=0）返回 false', () => {
+    mockRun.mockReturnValue({ changes: 0 })
+
+    const ok = markSuccess('exec-1', 'ok', 100)
+
+    expect(ok).toBe(false)
+    const sql = vi.mocked(db.prepare).mock.calls.at(-1)![0] as string
+    expect(sql).toContain("status = 'running'")
+  })
+
+  it('markSuccess 在 running 记录上（changes=1）返回 true', () => {
+    mockRun.mockReturnValue({ changes: 1 })
+
+    expect(markSuccess('exec-1', 'ok', 100)).toBe(true)
+  })
+
+  it('markFailed 的 UPDATE 带 status=running 条件，非 running 记录（changes=0）返回 false', () => {
+    mockRun.mockReturnValue({ changes: 0 })
+
+    const ok = markFailed('exec-1', 'boom', 1)
+
+    expect(ok).toBe(false)
+    const sql = vi.mocked(db.prepare).mock.calls.at(-1)![0] as string
+    expect(sql).toContain("status = 'running'")
+  })
+})
+
+describe('computeNextExecutionTime - cron 整分对齐（TC-ENGINE-013）', () => {
+  it('cron 下次时间应对齐整分（无秒级尾差）', () => {
+    // 10:07:46.123 — 修复前旧实现从 afterSec+60（:46）逐分搜索，会得到 10:30:46 这类带尾差的时间
+    const after = new Date(2026, 0, 15, 10, 7, 46, 123).getTime()
+    const task = makeTask({ schedule: { type: 'cron', expression: '30 * * * *' } })
+
+    const result = computeNextExecutionTime(task, after)!
+
+    expect(result).toBeGreaterThan(after)
+    // 对齐整分：毫秒时间戳能被 60000 整除
+    expect(result % 60_000).toBe(0)
+    const d = new Date(result)
+    expect(d.getHours()).toBe(10)
+    expect(d.getMinutes()).toBe(30)
+    expect(d.getSeconds()).toBe(0)
   })
 })

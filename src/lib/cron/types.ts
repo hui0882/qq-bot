@@ -59,8 +59,10 @@ export interface CronTask {
   tools?: string[];
   /** 输出格式 */
   outputFormat: OutputFormat;
-  /** 是否启用 */
+  /** 是否启用（用户意志：1=参与调度，0=用户暂停） */
   enabled: boolean;
+  /** 系统终态（completed=单次执行完成 / expired=过期），NULL=进行中；与 enabled 正交 */
+  status?: 'completed' | 'expired';
   /** 下次执行时间戳 */
   nextRunAt?: number;
   /** 上次执行时间戳 */

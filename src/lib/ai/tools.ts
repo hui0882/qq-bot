@@ -3,122 +3,8 @@
 
 import { getUserAIConfig, upsertUserAIConfig } from '@/lib/db/queries/ai'
 import type { ToolDefinition } from './types'
-
-// 定时任务工具定义（避免循环依赖）
-const CRON_TOOLS: ToolDefinition[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'create_scheduled_task',
-      description: '创建定时任务。当用户要求定时执行某项操作时使用。',
-      parameters: {
-        type: 'object',
-        properties: {
-          name: { type: 'string', description: '任务名称' },
-          schedule_type: {
-            type: 'string',
-            description: '任务类型：oneTime（单次执行）、cron（循环执行，按星期/月份/日期）、interval（间隔执行）',
-            enum: ['oneTime', 'cron', 'interval'],
-          },
-          schedule_config: {
-            type: 'object',
-            description: '调度配置，根据类型不同包含不同字段',
-            properties: {
-              at: { type: 'string', description: '[oneTime] 执行时间，格式 "YYYY-MM-DDTHH:mm" 或 "HH:mm"' },
-              time: { type: 'string', description: '[cron] 执行时间，格式 "HH:mm"' },
-              weekdays: { type: 'array', items: { type: 'number' }, description: '[cron] 星期几，1=周一~7=周日' },
-              months: { type: 'array', items: { type: 'number' }, description: '[cron] 月份，1-12' },
-              days: { type: 'array', items: { type: 'number' }, description: '[cron] 日期，1-31' },
-              first_run: { type: 'string', description: '[interval] 首次执行时间' },
-              interval_value: { type: 'number', description: '[interval] 间隔数值' },
-              interval_unit: { type: 'string', description: '[interval] 间隔单位：m(分钟)/h(小时)/d(天)' },
-              end_time: { type: 'string', description: '[interval] 截止时间（选填），格式 "YYYY-MM-DDTHH:mm"' },
-            },
-          },
-          prompt: { type: 'string', description: '任务提示词，执行时发送给 AI 的内容' },
-          silent: { type: 'boolean', description: '是否静默模式' },
-          output_format: { type: 'string', description: '输出格式：text 或 voice' },
-        },
-        required: ['name', 'schedule_type', 'schedule_config', 'prompt'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'list_scheduled_tasks',
-      description: '列出当前用户的所有定时任务。',
-      parameters: { type: 'object', properties: {}, required: [] },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'get_scheduled_task_detail',
-      description: '获取指定定时任务的详细信息和执行日志。',
-      parameters: {
-        type: 'object',
-        properties: { task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' } },
-        required: ['task_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'update_scheduled_task',
-      description: '更新指定定时任务的属性。',
-      parameters: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string', description: '任务 ID' },
-          name: { type: 'string', description: '新的任务名称' },
-          schedule: { type: 'string', description: '新的调度规则' },
-          prompt: { type: 'string', description: '新的任务提示词' },
-          silent: { type: 'boolean', description: '是否静默模式' },
-          output_format: { type: 'string', description: '输出格式：text 或 voice' },
-        },
-        required: ['task_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'delete_scheduled_task',
-      description: '删除指定定时任务。',
-      parameters: {
-        type: 'object',
-        properties: { task_id: { type: 'string', description: '任务 ID' } },
-        required: ['task_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'pause_scheduled_task',
-      description: '暂停指定定时任务。',
-      parameters: {
-        type: 'object',
-        properties: { task_id: { type: 'string', description: '任务 ID' } },
-        required: ['task_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'resume_scheduled_task',
-      description: '恢复已暂停的定时任务。',
-      parameters: {
-        type: 'object',
-        properties: { task_id: { type: 'string', description: '任务 ID' } },
-        required: ['task_id'],
-      },
-    },
-  },
-]
+// 定时任务工具统一定义（spec P7 去重：删除本文件的内联拷贝，避免两份定义漂移）
+import { CRON_TOOLS } from '@/lib/cron/tools'
 
 // ============ 工具定义（OpenAI 格式） ============
 
@@ -236,14 +122,20 @@ export async function executeToolCall(userId: number, toolName: string, args: Re
     case 'update_scheduled_task':
     case 'delete_scheduled_task':
     case 'pause_scheduled_task':
-    case 'resume_scheduled_task': {
+    case 'resume_scheduled_task':
+    case 'batch_create_scheduled_tasks':
+    case 'batch_update_scheduled_tasks':
+    case 'batch_delete_scheduled_tasks':
+    case 'batch_pause_resume_scheduled_tasks': {
       try {
         const { executeCronToolCall } = await import('@/lib/cron/tools')
         const message = await executeCronToolCall(toolName, args as Record<string, any>, String(userId))
-        // executeCronToolCall 以字符串表达结果，失败时统一以 "X失败：" 前缀开头，
-        // 或包含 "❌" 标记（如 "任务不存在"）。据此判定真实成败，避免失败被伪装成成功。
+        // executeCronToolCall 以字符串表达结果，失败时统一以 "X失败：" 前缀开头（含批量
+        // 工具的 "批量X失败："），或包含 "❌" 标记（如 "任务不存在"）。据此判定真实成败，
+        // 避免失败被伪装成成功。批量完成消息（"批量操作完成：成功 X / 失败 Y"，含部分失败）
+        // 不整体判失败，逐条明细已自带 ✅/❌ 标记。
         const success =
-          !/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败)/.test(message) &&
+          !/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败|批量创建失败|批量更新失败|批量删除失败|批量暂停失败|批量恢复失败|批量操作失败)/.test(message) &&
           !message.startsWith('未知的定时任务工具') &&
           !message.startsWith('❌')
         return { success, message }

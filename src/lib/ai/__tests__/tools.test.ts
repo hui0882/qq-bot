@@ -12,8 +12,9 @@ const { mockExecuteCronToolCall } = vi.hoisted(() => ({
   mockExecuteCronToolCall: vi.fn(),
 }))
 
-// Mock 定时任务工具模块（executeToolCall 中动态导入）
+// Mock 定时任务工具模块（CRON_TOOLS 为静态导入，executeCronToolCall 为动态导入）
 vi.mock('@/lib/cron/tools', () => ({
+  CRON_TOOLS: [],
   executeCronToolCall: mockExecuteCronToolCall,
 }))
 
@@ -37,6 +38,12 @@ describe('executeToolCall - 定时任务工具成功判定', () => {
     '暂停失败：未知错误',
     '恢复失败：计算错误',
     '查询失败：缺少任务 ID',
+    '批量创建失败：tasks 不能为空',
+    '批量更新失败：task_ids 不能为空',
+    '批量删除失败：task_ids 不能为空',
+    '批量暂停失败：task_ids 不能为空',
+    '批量恢复失败：task_ids 不能为空',
+    '批量操作失败：action 必须为 pause 或 resume',
   ])('消息以"X失败："开头（%s）应判定为失败', async (message) => {
     mockExecuteCronToolCall.mockResolvedValue(message)
 
@@ -97,5 +104,33 @@ describe('executeToolCall - 定时任务工具成功判定', () => {
     expect(result.success).toBe(false)
     expect(result.message).toContain('定时任务工具执行失败')
     expect(result.message).toContain('boom')
+  })
+
+  it.each([
+    'batch_create_scheduled_tasks',
+    'batch_update_scheduled_tasks',
+    'batch_delete_scheduled_tasks',
+    'batch_pause_resume_scheduled_tasks',
+  ])('批量工具 %s 应路由到 executeCronToolCall（而非落入 default 未知工具）', async (toolName) => {
+    mockExecuteCronToolCall.mockResolvedValue('批量操作完成：成功 1 / 失败 0')
+
+    const args = toolName === 'batch_create_scheduled_tasks' ? { tasks: [] } : { task_ids: [] }
+    const result = await executeToolCall(123, toolName, args)
+
+    expect(mockExecuteCronToolCall).toHaveBeenCalledWith(toolName, args, '123')
+    expect(result.success).toBe(true)
+    expect(result.message).toBe('批量操作完成：成功 1 / 失败 0')
+  })
+
+  it.each([
+    '批量操作完成：成功 2 / 失败 0',
+    '批量操作完成：成功 1 / 失败 2\n✅ abc12345 任务A: 已删除\n❌ xyz98765 任务B: 任务不存在\n❌ qwe45678 任务C: 任务不存在',
+  ])('批量完成消息（含部分失败）应判定为成功：%s', async (message) => {
+    mockExecuteCronToolCall.mockResolvedValue(message)
+
+    const result = await executeToolCall(123, 'batch_delete_scheduled_tasks', {})
+
+    expect(result.success).toBe(true)
+    expect(result.message).toBe(message)
   })
 })
