@@ -15,6 +15,7 @@ import { configManager } from '../../config'
 import { napcatWS } from '../../napcat-ws'
 import { logger } from '../../logger'
 import { callLLM } from '../../ai/llm-client'
+import { extractTextToolCalls } from '../../ai/tool-call-recovery'
 import { getUserAIConfig } from '../../db/queries/ai'
 import { textToSpeech } from '../../tts'
 import { readFileSync, unlinkSync } from 'fs'
@@ -118,6 +119,7 @@ async function withSendRetry<T>(
  * 流程：
  * 1. 构建 AI 上下文（注入系统时间与任务元信息）
  * 2. 调用 AI（超时控制；重试由 callLLM 内部统一处理）
+ * 2.5 剥离文本工具调用块（防泄露；剥离后正文为空视为静默不发送）
  * 3. 检查静默标记
  * 4. 发送结果给用户（带独立重试）
  * 5. 返回执行结果
@@ -142,9 +144,41 @@ export async function executeTask(exec: TaskExecution): Promise<ExecutionResult>
     const timeout = context.timeout || DEFAULT_TIMEOUT
     const response = await callAIWithTimeout(context, timeout)
 
+    // 2.5 剥离文本工具调用块（部分模型把 tool_calls 以 <dots_function_call>
+    // 文本形式输出在 content 中；cron 场景不做恢复执行，只保证垃圾文本不出站）
+    const { cleanedContent, toolCalls } = extractTextToolCalls(response)
+
+    if (cleanedContent.length === 0) {
+      // 剥离后正文为空 → 视为静默：不发送消息，执行仍算成功
+      logger.logSystem('CronEngine.Executor: toolcall_only_response', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        taskName: exec.taskName,
+        rawLength: response.length,
+        recoveredToolCalls: toolCalls.length,
+      })
+
+      const duration = Date.now() - startTime
+      logger.logSystem('CronEngine.Executor: success', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        taskName: exec.taskName,
+        attempts: 1,
+        duration,
+        silent: true,
+      })
+
+      return {
+        status: 'success',
+        result: cleanedContent,
+        duration,
+        attempts: 1,
+      }
+    }
+
     // 3. 检查静默标记并发送结果（带独立重试）
-    const silent = isSilentResponse(response)
-    await sendResultWithRetry(exec, response, silent)
+    const silent = isSilentResponse(cleanedContent)
+    await sendResultWithRetry(exec, cleanedContent, silent)
 
     const duration = Date.now() - startTime
     logger.logSystem('CronEngine.Executor: success', {
@@ -158,7 +192,7 @@ export async function executeTask(exec: TaskExecution): Promise<ExecutionResult>
 
     return {
       status: 'success',
-      result: response,
+      result: cleanedContent,
       duration,
       attempts: 1,
     }

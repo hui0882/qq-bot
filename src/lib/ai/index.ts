@@ -5,6 +5,7 @@ import { callLLM } from './llm-client'
 import { getUserAIConfig } from '@/lib/db/queries/ai'
 import { buildSystemPrompt } from './prompt'
 import { PROMPT_TOOLS, executeToolCall } from './tools'
+import { extractTextToolCalls } from './tool-call-recovery'
 import { CRON_SYSTEM_PROMPT } from '@/lib/cron/tools'
 import { SCHOOL_TOOLS } from '@/lib/school/tools'
 import { logger } from '@/lib/logger'
@@ -101,6 +102,27 @@ export async function processAIMessage(
   }
 
   // 9. 处理工具调用
+  // 9.0 文本工具调用恢复：部分模型（如 dots3-note-prev）不返回原生 tool_calls，
+  // 而是把调用以 <dots_function_call> 文本块输出在 content 中。
+  // 从 content 恢复出 toolCalls 后走下方原生的工具调用路径，防止调用文本泄露给用户。
+  if (!response.error && !(response.toolCalls && response.toolCalls.length > 0) && response.content) {
+    const recovery = extractTextToolCalls(response.content)
+    if (recovery.toolCalls.length > 0) {
+      response.content = recovery.cleanedContent
+      response.toolCalls = recovery.toolCalls.map(tc => ({
+        id: tc.id,
+        type: 'function' as const,
+        function: {
+          name: tc.name,
+          arguments: JSON.stringify(tc.arguments),
+        },
+      }))
+    } else if (recovery.cleanedContent !== response.content) {
+      // 只有解析失败的调用块：剥不掉执行，但绝不能把原始调用文本发给用户
+      response.content = recovery.cleanedContent
+    }
+  }
+
   if (!response.error && response.toolCalls && response.toolCalls.length > 0) {
     const toolCall = response.toolCalls[0] // 取第一个工具调用
     let args: Record<string, unknown> = {}
@@ -183,6 +205,18 @@ export async function processAIMessage(
       } else {
         // 如果最终回复失败，直接用工具结果
         response.content = toolResult.message
+      }
+    }
+  }
+
+  // 9.9 兜底剥离：防止二次生成的最终回复中又混入文本调用块泄露给用户
+  if (!response.error && response.content) {
+    const finalContent = extractTextToolCalls(response.content)
+    if (finalContent.cleanedContent !== response.content) {
+      response.content = finalContent.cleanedContent
+      // 剥离后正文为空时回退工具结果（宁可不回复也不能发调用文本）
+      if (!response.content && response.toolResult) {
+        response.content = response.toolResult.message
       }
     }
   }
