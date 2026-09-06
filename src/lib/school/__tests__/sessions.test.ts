@@ -85,6 +85,17 @@ describe('withValidCredential 懒刷新', () => {
     expect(getSession('u1', SCHOOL)).toBeNull()
   })
 
+  it('换绑学号：旧会话被弃用并重新登录', async () => {
+    saveSession('u1', SCHOOL, { user: 'oldstu', saved_at: 't', cookies: [['k', 'v']] })
+    const r = await withValidCredential(
+      'u1', SCHOOL, { username: 'newstu', password: 'pw' },
+      async (jar) => jar.header('https://vpn.csust.edu.cn/'),
+    )
+    expect(loginMock).toHaveBeenCalledTimes(1) // 旧会话弃用 → 走登录
+    expect(r).toBe('access_token=t1') // fn 收到的是新登录的 jar
+    expect(getSession('u1', SCHOOL)?.user).toBe('newstu')
+  })
+
   it('并发同用户只登录一次（互斥合并）', async () => {
     loginMock.mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 20))

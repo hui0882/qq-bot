@@ -63,7 +63,12 @@ export async function withValidCredential<T>(
   fn: (jar: CookieJar) => Promise<T>,
 ): Promise<T> {
   let jar: CookieJar | null = null
-  const stored = getSession(userId, school)
+  let stored = getSession(userId, school)
+  // /set-config 换绑到不同学号后，旧学生会话不能再用（可能导入错误学生的课表）
+  if (stored && stored.user && creds.username && stored.user !== creds.username) {
+    deleteSession(userId, school)
+    stored = null
+  }
   if (stored) jar = jarFromCredential(stored).jar
   if (!jar) jar = jarFromCredential(await loginAndSave(userId, school, creds)).jar
   try {
