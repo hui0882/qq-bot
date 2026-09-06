@@ -235,8 +235,9 @@ export function initDatabase(): void {
       weeks TEXT NOT NULL,
       time_range TEXT,
       created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      UNIQUE(user_id, term, day_of_week, slot, course_name)
+      updated_at INTEGER NOT NULL
+      -- 不设 UNIQUE(user_id, term, day_of_week, slot, course_name)：同名课拆半学期
+      -- 会产生同键两行（教师/教室不同），幂等由 replaceTimetable 先删后插保证
     )
   `)
   database.exec(`
