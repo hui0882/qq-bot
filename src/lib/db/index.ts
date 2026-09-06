@@ -30,8 +30,9 @@ function getDb(): Database.Database {
 
     // 创建数据库连接
     const db = new Database(DB_PATH, {
-      // 开发环境打印 SQL
-      verbose: process.env.NODE_ENV === 'development' ? console.log : undefined,
+      // SQL 执行日志开关：默认关闭（dev 模式全量打印会刷屏，配合 MemoryWorker 等
+      // 周期查询时尤其严重）。需要排查 SQL 时显式设置环境变量 SQL_VERBOSE=1 开启。
+      verbose: process.env.SQL_VERBOSE === '1' ? console.log : undefined,
     })
 
     // 配置数据库参数
