@@ -214,8 +214,11 @@ async function h5Authorize(jar: CookieJar): Promise<string> {
       if (attempt < 3) await sleep(1000)
     }
   }
+  // 真正的凭证过期已在 h5AuthorizeOnce 内检测并立即上抛；能走到这里的
+  // 只剩非过期瞬态故障（berserker 重定向闭环、缺 ticket、oauth 失败）。
+  // 用 FETCH_ERROR，避免上层 withValidCredential 误触发完整 CAS 重登。
   throw new StageError(
-    'CREDENTIAL_EXPIRED',
+    'FETCH_ERROR',
     `一卡通 H5 授权连续失败（偶发网关弹转或凭证失效），请重试一次或重新执行 login: ${(lastErr as Error).message}`,
   )
 }

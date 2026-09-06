@@ -1,6 +1,9 @@
-/** 电费模块纯函数单测：校区/楼栋归一化、房间前缀 */
-import { describe, it, expect } from 'vitest'
-import { normalizeCampus, findBuilding, applyRoomPrefix, BUILDINGS } from '@/lib/school/cas/electricity-core'
+/** 电费模块纯函数单测：校区/楼栋归一化、房间前缀、H5 授权兜底 */
+import { describe, it, expect, vi } from 'vitest'
+import {
+  normalizeCampus, findBuilding, applyRoomPrefix, BUILDINGS, queryElectricity,
+} from '@/lib/school/cas/electricity-core'
+import { CookieJar } from '@/lib/school/cas/http'
 import { StageError } from '@/lib/school/cas/errors'
 
 describe('normalizeCampus', () => {
@@ -48,4 +51,22 @@ describe('applyRoomPrefix', () => {
     expect(applyRoomPrefix('西苑1栋', '408')).toBe('408')
     expect(applyRoomPrefix('行健轩5栋A区', 'A505')).toBe('A505')
   })
+})
+
+describe('queryElectricity H5 授权兜底', () => {
+  it('H5 授权 3 次重试后仍失败（无 ticket 的非 CAS 页）→ FETCH_ERROR 而非 CREDENTIAL_EXPIRED', async () => {
+    // 返回不含 ticket 的普通 HTML 页（不命中 isCasLoginPage / 请输入账号 判定）
+    const fetchMock = vi.fn(async () =>
+      new Response('<html>err</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await expect(
+        queryElectricity(new CookieJar(), '金盆岭校区', '西苑1栋', '408'),
+      ).rejects.toMatchObject({ stage: 'FETCH_ERROR' })
+      expect(fetchMock).toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }, 15000)
 })
