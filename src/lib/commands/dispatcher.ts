@@ -3,7 +3,8 @@
 
 import { configManager } from '../config'
 import { logger } from '../logger'
-import { napcatWS } from '../napcat-ws'
+import { sendText } from '../channel/sender'
+import type { ChannelName } from '../channel/types'
 import { getHandler } from './registry'
 import type { CommandDefinition, CommandConditions } from '@/types/napcat'
 import type { CommandContext, CommandResult } from './types'
@@ -63,7 +64,7 @@ function validateArgs(
 
 async function checkConditions(
   conditions: CommandConditions | undefined,
-  _userId: number,
+  _userId: string | number,
 ): Promise<string | null> {
   if (!conditions) return null
 
@@ -90,12 +91,23 @@ async function checkConditions(
   return null
 }
 
-async function sendReply(userId: number, text: string): Promise<void> {
-  await napcatWS.sendAction('send_msg', {
-    message_type: 'private',
-    user_id: String(userId),
-    message: [{ type: 'text', data: { text } }],
-  })
+async function sendReply(event: Record<string, unknown>, text: string): Promise<void> {
+  const channel: ChannelName = event.__channel === 'qqbot' ? 'qqbot' : 'napcat'
+  const userId = event.user_id
+  if (userId === undefined || userId === null) return
+  const replyToMessageId = channel === 'qqbot' && event.message_id !== undefined
+    ? String(event.message_id)
+    : undefined
+
+  const result = await sendText(
+    channel,
+    { scene: 'private', userId: String(userId) },
+    text,
+    { replyToMessageId },
+  )
+  if (!result.ok) {
+    logger.logSystem('Command: reply failed', { channel, error: result.message })
+  }
 }
 
 export async function dispatchCommand(
@@ -107,8 +119,8 @@ export async function dispatchCommand(
   const messageType = event.message_type as string
   if (messageType !== 'private') return false
 
-  const userId = event.user_id as number
-  if (!userId) return false
+  const userId = event.user_id as string | number | undefined
+  if (userId === undefined || userId === null || userId === 0 || userId === '0') return false
 
   const text = extractText(event)
   if (!text) return false
@@ -124,7 +136,7 @@ export async function dispatchCommand(
 
   // Bare /
   if (parsed.name === '') {
-    await sendReply(userId, '💡 请输入 /help 查看所有可用命令')
+    await sendReply(event, '💡 请输入 /help 查看所有可用命令')
     return true
   }
 
@@ -132,7 +144,7 @@ export async function dispatchCommand(
   const definition = findDefinition(parsed.name)
   if (!definition) {
     await sendReply(
-      userId,
+      event,
       `❌ 未知命令: /${parsed.name}\n\n输入 /help 查看所有可用命令`,
     )
     return true
@@ -141,14 +153,14 @@ export async function dispatchCommand(
   // Validate args
   const argError = validateArgs(parsed.args, definition)
   if (argError) {
-    await sendReply(userId, argError)
+    await sendReply(event, argError)
     return true
   }
 
   // Check conditions
   const conditionError = await checkConditions(definition.conditions, userId)
   if (conditionError) {
-    await sendReply(userId, conditionError)
+    await sendReply(event, conditionError)
     return true
   }
 
@@ -158,7 +170,7 @@ export async function dispatchCommand(
     logger.logSystem('Command: handler not found', {
       handler: definition.handler,
     })
-    await sendReply(userId, '❌ 命令处理异常，请联系管理员')
+    await sendReply(event, '❌ 命令处理异常，请联系管理员')
     return true
   }
 
@@ -173,7 +185,7 @@ export async function dispatchCommand(
   try {
     const result: CommandResult = await handler(ctx)
     if (result.reply) {
-      await sendReply(userId, result.reply)
+      await sendReply(event, result.reply)
     }
     logger.logSystem('Command: handled', { command: parsed.name, userId })
     return result.handled
@@ -182,7 +194,7 @@ export async function dispatchCommand(
       command: parsed.name,
       error: (err as Error).message,
     })
-    await sendReply(userId, '❌ 命令执行出错，请稍后重试')
+    await sendReply(event, '❌ 命令执行出错，请稍后重试')
     return true
   }
 }

@@ -2,18 +2,25 @@
 // Message handler: commands, text echo, voice reply
 
 import { textToSpeech } from './tts'
-import { napcatWS } from './napcat-ws'
 import { configManager } from './config'
 import { getUserResponseType } from './user-config'
 import { dispatchCommand } from './commands'
 import { logger } from './logger'
 import { processAIMessage, friendlyAIErrorMessage } from './ai'
 import { callLLM } from './ai/llm-client'
-import { readFileSync, unlinkSync } from 'fs'
+import { unlinkSync } from 'fs'
 import { splitMessage, calculateDelay, sleep } from './message-splitter'
+import { sendText, sendVoice } from './channel/sender'
+import type { ChannelName } from './channel/types'
 import type { AIConfig } from '@/types/napcat'
 
-const lastReplyTime = new Map<number, number>()
+interface ReplyTarget {
+  channel: ChannelName
+  userId: string
+  replyToMessageId?: string
+}
+
+const lastReplyTime = new Map<string, number>()
 const REPLY_COOLDOWN = 3000
 
 function extractText(event: Record<string, unknown>): string | null {
@@ -30,7 +37,7 @@ function extractText(event: Record<string, unknown>): string | null {
   return text.length > 500 ? text.slice(0, 500) + '...' : text
 }
 
-function getEffectiveMode(userId: number): 'off' | 'always' | 'auto' {
+function getEffectiveMode(userId: string | number): 'off' | 'always' | 'auto' {
   const config = configManager.getConfig()
   const globalMode = config.voiceReply?.mode || 'off'
 
@@ -56,24 +63,31 @@ function getEffectiveMode(userId: number): 'off' | 'always' | 'auto' {
   return globalMode
 }
 
-async function sendTextReply(userId: number, text: string): Promise<void> {
-  const result = await napcatWS.sendAction('send_msg', {
-    message_type: 'private',
-    user_id: String(userId),
-    message: [{ type: 'text', data: { text } }],
-  })
-  if (result.status === 'ok') {
-    logger.logSystem('TextReply: sent', { userId })
+async function sendTextReply(target: ReplyTarget, text: string): Promise<void> {
+  const result = await sendText(
+    target.channel,
+    { scene: 'private', userId: target.userId },
+    text,
+    { replyToMessageId: target.replyToMessageId },
+  )
+  if (result.ok) {
+    logger.logSystem('TextReply: sent', { userId: target.userId, channel: target.channel })
   } else {
-    logger.logSystem('TextReply: failed', { error: result.message })
+    logger.logSystem('TextReply: failed', { error: result.message, channel: target.channel })
   }
 }
 
-async function sendVoiceReply(userId: number, text: string): Promise<void> {
+async function sendVoiceReply(target: ReplyTarget, text: string): Promise<void> {
   const config = configManager.getConfig()
-  if (!config.tts?.enabled) return
+  if (!config.tts?.enabled) {
+    if (target.channel === 'qqbot') {
+      // 语音未启用时 QQ 通道回退文本，避免静默丢失回复
+      await sendTextReply(target, text)
+    }
+    return
+  }
 
-  logger.logSystem('VoiceReply: processing', { userId, text: text.slice(0, 50) })
+  logger.logSystem('VoiceReply: processing', { userId: target.userId, text: text.slice(0, 50) })
 
   const ttsResult = await textToSpeech(text)
   if (!ttsResult.success || !ttsResult.audioPath) {
@@ -82,21 +96,21 @@ async function sendVoiceReply(userId: number, text: string): Promise<void> {
   }
 
   try {
-    const audioBuffer = readFileSync(ttsResult.audioPath)
-    const base64Audio = audioBuffer.toString('base64')
-    const format = config.tts.format || 'wav'
-    const mimeType = format === 'mp3' ? 'audio/mpeg' : `audio/${format}`
+    const result = await sendVoice(
+      target.channel,
+      { scene: 'private', userId: target.userId },
+      ttsResult.audioPath,
+      { replyToMessageId: target.replyToMessageId },
+    )
 
-    const result = await napcatWS.sendAction('send_msg', {
-      message_type: 'private',
-      user_id: String(userId),
-      message: [{ type: 'record', data: { file: `data:${mimeType};base64,${base64Audio}` } }],
-    })
-
-    if (result.status === 'ok') {
-      logger.logSystem('VoiceReply: sent', { userId })
+    if (result.ok) {
+      logger.logSystem('VoiceReply: sent', { userId: target.userId, channel: target.channel })
     } else {
-      logger.logSystem('VoiceReply: send failed', { error: result.message })
+      logger.logSystem('VoiceReply: send failed', { error: result.message, channel: target.channel })
+      // QQ 官方语音发送失败时回退文本，避免静默丢失
+      if (target.channel === 'qqbot') {
+        await sendTextReply(target, text)
+      }
     }
   } catch (err) {
     logger.logSystem('VoiceReply: error', { error: (err as Error).message })
@@ -109,12 +123,12 @@ async function sendVoiceReply(userId: number, text: string): Promise<void> {
  * 分段发送文字消息
  * 首段立即发送，后续段按动态延迟发送
  */
-async function sendTextReplySplit(userId: number, text: string): Promise<void> {
+async function sendTextReplySplit(target: ReplyTarget, text: string): Promise<void> {
   const segments = splitMessage(text)
 
   // 如果没有分隔符，fallback 为整条发送
   if (segments.length <= 1) {
-    await sendTextReply(userId, text)
+    await sendTextReply(target, text)
     return
   }
 
@@ -124,10 +138,10 @@ async function sendTextReplySplit(userId: number, text: string): Promise<void> {
         const delay = calculateDelay(segments[i - 1])
         await sleep(delay)
       }
-      await sendTextReply(userId, segments[i])
+      await sendTextReply(target, segments[i])
     } catch (err) {
       logger.logSystem('TextReplySplit: segment send failed', {
-        userId,
+        userId: target.userId,
         segment: i,
         total: segments.length,
         error: (err as Error).message,
@@ -142,12 +156,12 @@ async function sendTextReplySplit(userId: number, text: string): Promise<void> {
  * 分段发送语音消息
  * 首段立即发送，后续段按动态延迟发送
  */
-async function sendVoiceReplySplit(userId: number, text: string): Promise<void> {
+async function sendVoiceReplySplit(target: ReplyTarget, text: string): Promise<void> {
   const segments = splitMessage(text)
 
   // 如果没有分隔符，fallback 为整条发送
   if (segments.length <= 1) {
-    await sendVoiceReply(userId, text)
+    await sendVoiceReply(target, text)
     return
   }
 
@@ -157,10 +171,10 @@ async function sendVoiceReplySplit(userId: number, text: string): Promise<void> 
       await sleep(delay)
     }
     try {
-      await sendVoiceReply(userId, segments[i])
+      await sendVoiceReply(target, segments[i])
     } catch (err) {
       logger.logSystem('VoiceReplySplit: segment failed', {
-        userId,
+        userId: target.userId,
         segment: i,
         error: (err as Error).message,
       })
@@ -174,7 +188,7 @@ async function sendVoiceReplySplit(userId: number, text: string): Promise<void> 
  * 将第一阶段的回复作为上下文，让 AI 继续回复剩余内容
  */
 async function getSecondStageResponse(
-  userId: number,
+  userId: string | number,
   userMessage: string,
   firstResponse: string,
   replyType: 'text' | 'voice',
@@ -206,12 +220,20 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
   if (postType !== 'message') return
 
   // 忽略发出的消息，只处理收到的消息
-  const selfId = event.self_id as number
-  const userId = event.user_id as number
-  if (selfId && userId === selfId) return
+  const selfId = event.self_id
+  const rawUserId = event.user_id
+  if (rawUserId === undefined || rawUserId === null || rawUserId === 0 || rawUserId === '0') return
+  const userId = String(rawUserId)
+  if (selfId && userId === String(selfId)) return
 
   const messageType = event.message_type as string
-  if (userId === 0 || messageType !== 'private') return
+  if (messageType !== 'private') return
+
+  const channel: ChannelName = event.__channel === 'qqbot' ? 'qqbot' : 'napcat'
+  const replyToMessageId = channel === 'qqbot' && event.message_id !== undefined
+    ? String(event.message_id)
+    : undefined
+  const target: ReplyTarget = { channel, userId, replyToMessageId }
 
   // 提取文本内容
   const textContent = extractText(event)
@@ -234,9 +256,9 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
     // AI 未启用，走原有 echo 逻辑
     const mode = getEffectiveMode(userId)
     if (mode === 'off') {
-      await sendTextReply(userId, textContent)
+      await sendTextReply(target, textContent)
     } else if (mode === 'always') {
-      await sendVoiceReply(userId, textContent)
+      await sendVoiceReply(target, textContent)
     }
     return
   }
@@ -278,7 +300,7 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
       },
     })
     // 友好文案（spec 5.5）：原始错误已在上方日志留存，不透出给用户
-    await sendTextReply(userId, friendlyAIErrorMessage(response))
+    await sendTextReply(target, friendlyAIErrorMessage(response))
     return
   }
 
@@ -313,9 +335,9 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
     // ====== 分段回复模式 ======
     // 阶段一：发送快速首条响应
     if (replyType === 'voice') {
-      await sendVoiceReply(userId, response._firstResponse)
+      await sendVoiceReply(target, response._firstResponse)
     } else {
-      await sendTextReply(userId, response._firstResponse)
+      await sendTextReply(target, response._firstResponse)
     }
 
     // 短暂延迟后获取第二阶段回复
@@ -333,17 +355,17 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
     if (secondResponse) {
       // 发送第二阶段回复（分段）
       if (replyType === 'voice') {
-        await sendVoiceReplySplit(userId, secondResponse)
+        await sendVoiceReplySplit(target, secondResponse)
       } else {
-        await sendTextReplySplit(userId, secondResponse)
+        await sendTextReplySplit(target, secondResponse)
       }
     }
   } else {
     // ====== 普通回复模式 ======
     if (replyType === 'voice') {
-      await sendVoiceReplySplit(userId, response.content)
+      await sendVoiceReplySplit(target, response.content)
     } else {
-      await sendTextReplySplit(userId, response.content)
+      await sendTextReplySplit(target, response.content)
     }
   }
 }

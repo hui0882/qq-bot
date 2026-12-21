@@ -18,7 +18,7 @@ export interface UserConfig {
 /**
  * 获取用户配置
  */
-export function getUserConfig(userId: number): UserConfig | null {
+export function getUserConfig(userId: string | number): UserConfig | null {
   const settings = getAllUserSettings(String(userId))
   if (Object.keys(settings).length === 0) return null
 
@@ -30,7 +30,7 @@ export function getUserConfig(userId: number): UserConfig | null {
 /**
  * 设置用户配置
  */
-export function setUserConfig(userId: number, config: UserConfig): void {
+export function setUserConfig(userId: string | number, config: UserConfig): void {
   if (config.responseType) {
     dbSetUserResponseType(String(userId), config.responseType)
   }
@@ -39,7 +39,7 @@ export function setUserConfig(userId: number, config: UserConfig): void {
 /**
  * 获取用户回复类型
  */
-export function getUserResponseType(userId: number): 'voice' | 'text' | 'auto' | null {
+export function getUserResponseType(userId: string | number): 'voice' | 'text' | 'auto' | null {
   return dbGetUserResponseType(String(userId))
 }
 

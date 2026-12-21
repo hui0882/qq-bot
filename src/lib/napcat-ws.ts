@@ -6,6 +6,7 @@ import { configManager } from './config'
 import { logger } from './logger'
 import { handleVoiceReply } from './voice-reply'
 import { handleFriendRequestEvent, handleFriendAddNotice } from './friend-request'
+import { resolveEffectiveChannel } from './channel/policy'
 
 type ResponseCallback = (response: OB11ActionResponse) => void
 type EventCallback = (event: Record<string, unknown>) => void
@@ -24,7 +25,10 @@ class NapCatWSClient {
 
   constructor() {
     configManager.onUpdate((config, keys) => {
-      if (keys.some((k) => k.startsWith('ws.'))) {
+      if (
+        keys.some((k) => k.startsWith('ws.')) &&
+        resolveEffectiveChannel(config) === 'napcat'
+      ) {
         logger.logSystem('Config changed, reconnecting...', { url: config.ws.url })
         this.disconnect()
         this.connect()
@@ -38,6 +42,12 @@ class NapCatWSClient {
     }
 
     const config = configManager.getConfig()
+
+    // NapCat 通道默认停用：仅当配置文件中开启切换且当前通道为 napcat 时才允许连接
+    if (typeof window === 'undefined' && resolveEffectiveChannel(config) !== 'napcat') {
+      logger.logSystem('NapCat 通道未启用，跳过连接')
+      return
+    }
 
     // URL 为空时不连接，等待用户配置
     if (!config.ws.url) {
@@ -236,8 +246,3 @@ export function getNapCatWS(): NapCatWSClient {
 }
 
 export const napcatWS = getNapCatWS()
-
-// Auto-connect on server-side module load
-if (typeof window === 'undefined') {
-  napcatWS.connect()
-}

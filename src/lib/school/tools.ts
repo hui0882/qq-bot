@@ -76,7 +76,7 @@ export const SCHOOL_TOOLS: ToolDefinition[] = [
 ]
 
 export async function executeSchoolTool(
-  userId: number,
+  userId: string | number,
   toolName: string,
   args: Record<string, unknown> = {},
 ): Promise<ToolResult> {

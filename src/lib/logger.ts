@@ -225,7 +225,7 @@ class Logger {
    */
   logTool(params: {
     action?: 'tool_call_start' | 'tool_call_end'
-    userId: number
+    userId: string | number
     tool: string
     args?: Record<string, unknown>
     toolCallId?: string
@@ -241,7 +241,7 @@ class Logger {
   }
 
   logAI(params: {
-    userId: number
+    userId: string | number
     direction: 'request' | 'response'
     data: {
       userMessage: string

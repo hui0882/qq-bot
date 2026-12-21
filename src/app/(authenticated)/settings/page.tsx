@@ -4,6 +4,8 @@
 import { useEffect, useState } from 'react'
 
 interface Config {
+  channel?: { active: 'qqbot' | 'napcat'; switcherEnabled: boolean }
+  qqbot?: { appId: string; clientSecret: string }
   ws: { url: string; token: string; reconnect: boolean; reconnectInterval: number; maxReconnectInterval: number }
   tts: { enabled: boolean; apiUrl: string; apiKey: string; model: string; voice: string; style: string; format: string }
   voiceReply: { mode: 'off' | 'always' | 'auto'; allowUserOverride: boolean }
@@ -42,6 +44,15 @@ interface TestResult {
   message: string
 }
 
+interface ChannelState {
+  active: 'qqbot' | 'napcat'
+  configured: 'qqbot' | 'napcat'
+  switcherEnabled: boolean
+  qqbotStatus: string
+  qqbotConfigured: boolean
+  napcatStatus: string
+}
+
 function MaskedInput({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
   const [revealed, setRevealed] = useState(false)
   const masked = value ? '•'.repeat(Math.min(value.length, 20)) : ''
@@ -73,6 +84,8 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [testResult, setTestResult] = useState<TestResult>({ status: 'idle', message: '' })
+  const [channelState, setChannelState] = useState<ChannelState | null>(null)
+  const [switching, setSwitching] = useState(false)
 
   useEffect(() => {
     fetch('/api/config')
@@ -81,16 +94,58 @@ export default function SettingsPage() {
         if (data.data) setConfig(data.data)
         setLoading(false)
       })
+    fetch('/api/channel')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.success) setChannelState(data.data)
+      })
+      .catch(() => { /* ignore */ })
   }, [])
+
+  const handleSwitchChannel = async (channel: 'qqbot' | 'napcat') => {
+    if (!config) return
+    if (channel === 'napcat') {
+      if (!confirm('⚠️ NapCat 属于非合规接入通道，存在账号风控风险。确定切换到 NapCat 吗？')) return
+    }
+    setSwitching(true)
+    setMessage('')
+    try {
+      const res = await fetch('/api/channel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel }),
+      })
+      const data = await res.json()
+      if (data.success) {
+        setConfig({ ...config, channel: { active: channel, switcherEnabled: config.channel?.switcherEnabled ?? false } })
+        setChannelState(data.data)
+        setMessage(`已切换到 ${channel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat'} 通道`)
+      } else {
+        setMessage(`切换失败: ${data.message}`)
+      }
+    } catch {
+      setMessage('切换失败: 请求异常')
+    } finally {
+      setSwitching(false)
+    }
+  }
 
   const handleSave = async () => {
     if (!config) return
     setSaving(true)
     setMessage('')
+    const effectiveChannel = config.channel?.switcherEnabled === true && config.channel.active === 'napcat'
+      ? 'napcat'
+      : 'qqbot'
+    const payload = {
+      ...config,
+      // switcherEnabled 只允许在配置文件中修改，提交时不下发；active 按当前有效值提交
+      channel: { active: effectiveChannel },
+    }
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
+      body: JSON.stringify(payload),
     })
     const data = await res.json()
     setMessage(data.success ? '保存成功，热重载已触发' : `保存失败: ${data.message}`)
@@ -191,11 +246,92 @@ export default function SettingsPage() {
 
   if (loading || !config) return <div className="flex items-center justify-center h-full">加载中...</div>
 
+  const switcherEnabled = config.channel?.switcherEnabled === true
+  const activeChannel: 'qqbot' | 'napcat' = channelState?.active
+    ?? (switcherEnabled && config.channel?.active === 'napcat' ? 'napcat' : 'qqbot')
+
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold">配置管理</h1>
 
-      {/* WS */}
+      {/* 消息通道 */}
+      <div className="rounded-lg border p-6 space-y-4">
+        <h2 className="text-lg font-semibold">消息通道</h2>
+        <p className="text-sm text-muted-foreground">当前机器人消息接入通道</p>
+
+        <div className="flex items-center gap-3 flex-wrap">
+          <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-medium ${
+            activeChannel === 'qqbot'
+              ? 'bg-primary/10 text-primary'
+              : 'bg-amber-50 text-amber-700 border border-amber-200'
+          }`}>
+            {activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat（高风险）'}
+          </span>
+          {channelState && (
+            <span className="text-xs text-muted-foreground">
+              {activeChannel === 'qqbot'
+                ? `连接状态: ${channelState.qqbotStatus}${channelState.qqbotConfigured ? '' : '（未配置 AppID/ClientSecret）'}`
+                : `连接状态: ${channelState.napcatStatus}`}
+            </span>
+          )}
+        </div>
+
+        {switcherEnabled ? (
+          <div className="space-y-2">
+            <div className="flex gap-3">
+              <button
+                type="button"
+                onClick={() => handleSwitchChannel('qqbot')}
+                disabled={switching || activeChannel === 'qqbot'}
+                className={`rounded-lg border-2 px-4 py-2 text-sm font-medium transition-colors disabled:opacity-60 ${
+                  activeChannel === 'qqbot' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'
+                }`}
+              >
+                QQ 官方机器人
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchChannel('napcat')}
+                disabled={switching || activeChannel === 'napcat'}
+                className={`rounded-lg border-2 px-4 py-2 text-sm font-medium transition-colors disabled:opacity-60 ${
+                  activeChannel === 'napcat' ? 'border-amber-500 bg-amber-50 text-amber-700' : 'border-muted hover:border-muted-foreground/30'
+                }`}
+              >
+                NapCat（高风险）
+              </button>
+            </div>
+            <p className="text-xs text-amber-600">⚠️ NapCat 属于非合规接入通道，存在账号风控风险，仅作为临时备选路线。</p>
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            通道切换未启用（如需切换，请在配置文件中将 channel.switcherEnabled 设为 true）。
+          </p>
+        )}
+
+        <div className="grid gap-4 md:grid-cols-2 border-t pt-4">
+          <div>
+            <label className="mb-1 block text-sm font-medium">QQ 机器人 AppID</label>
+            <input
+              type="text"
+              value={config.qqbot?.appId || ''}
+              onChange={(e) => setConfig({ ...config, qqbot: { appId: e.target.value, clientSecret: config.qqbot?.clientSecret || '' } })}
+              placeholder="AppID"
+              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-sm font-medium">QQ 机器人 ClientSecret</label>
+            <MaskedInput
+              value={config.qqbot?.clientSecret || ''}
+              onChange={(v) => setConfig({ ...config, qqbot: { appId: config.qqbot?.appId || '', clientSecret: v } })}
+              placeholder="ClientSecret"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* WS（NapCat） */}
+      {switcherEnabled && (
       <div className="rounded-lg border p-6 space-y-4">
         <h2 className="text-lg font-semibold">WebSocket 连接</h2>
         <div>
@@ -243,6 +379,7 @@ export default function SettingsPage() {
           </div>
         </div>
       </div>
+      )}
 
       {/* Voice Reply */}
       <div className="rounded-lg border p-6 space-y-4">

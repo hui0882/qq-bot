@@ -6,6 +6,14 @@
 
 ```json
 {
+  "channel": {
+    "active": "qqbot",
+    "switcherEnabled": false
+  },
+  "qqbot": {
+    "appId": "你的机器人 AppID",
+    "clientSecret": "你的机器人 ClientSecret"
+  },
   "ws": {
     "url": "ws://192.0.2.1:3001",
     "token": "your-ws-token",
@@ -46,7 +54,28 @@
 
 ## 配置项详解
 
-### WebSocket 连接 (`ws`)
+### 消息通道 (`channel`)
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `active` | `'qqbot' \| 'napcat'` | `qqbot` | 当前使用的通道 |
+| `switcherEnabled` | boolean | `false` | 是否允许在 Web 设置页切换通道（**仅能在配置文件中修改**） |
+
+- 默认走 QQ 官方机器人通道（`qqbot`），NapCat 连接不会启动。
+- `switcherEnabled` 为 `false` 时：设置页不显示切换按钮和 NapCat 选项，即使 `active` 写成 `napcat` 也强制走 `qqbot`。
+- 在配置文件中将 `switcherEnabled` 改为 `true` 并保存后，设置页才会显示通道切换按钮和 NapCat 选项。
+- NapCat 属于非合规接入通道，存在账号风控风险，后续将逐步移除。
+
+### QQ 官方机器人 (`qqbot`)
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `appId` | string | - | QQ 开放平台机器人 AppID |
+| `clientSecret` | string | - | QQ 开放平台机器人 ClientSecret |
+
+> 当前仅接入单聊（C2C）消息，群聊 @ 消息暂只记录日志、不回复。
+
+### WebSocket 连接 (`ws`，NapCat)
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|

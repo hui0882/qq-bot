@@ -23,6 +23,14 @@ const CONFIG_PATH = join(process.cwd(), 'data', 'config.json')
 const TEMPLATE_PATH = join(process.cwd(), 'data', 'config.template.json')
 
 const DEFAULT_CONFIG: PlatformConfig = {
+  channel: {
+    active: 'qqbot',
+    switcherEnabled: false,
+  },
+  qqbot: {
+    appId: '',
+    clientSecret: '',
+  },
   ws: {
     url: '',
     token: '',
@@ -218,6 +226,11 @@ class ConfigManager {
         }
       }
       return {
+        channel: {
+          active: parsed.channel?.active === 'napcat' ? 'napcat' : 'qqbot',
+          switcherEnabled: parsed.channel?.switcherEnabled === true,
+        },
+        qqbot: { ...DEFAULT_CONFIG.qqbot, ...parsed.qqbot },
         ws: { ...DEFAULT_CONFIG.ws, ...parsed.ws },
         tts: { ...DEFAULT_CONFIG.tts, ...parsed.tts },
         voiceReply: { ...DEFAULT_CONFIG.voiceReply, ...parsed.voiceReply },
@@ -264,6 +277,10 @@ class ConfigManager {
 
   private diffConfigs(old: PlatformConfig, curr: PlatformConfig): string[] {
     const keys: string[] = []
+    if (old.channel?.active !== curr.channel?.active) keys.push('channel.active')
+    if (old.channel?.switcherEnabled !== curr.channel?.switcherEnabled) keys.push('channel.switcherEnabled')
+    if (old.qqbot?.appId !== curr.qqbot?.appId) keys.push('qqbot.appId')
+    if (old.qqbot?.clientSecret !== curr.qqbot?.clientSecret) keys.push('qqbot.clientSecret')
     if (old.ws.url !== curr.ws.url) keys.push('ws.url')
     if (old.ws.token !== curr.ws.token) keys.push('ws.token')
     if (old.ws.reconnect !== curr.ws.reconnect) keys.push('ws.reconnect')
@@ -292,7 +309,13 @@ class ConfigManager {
   }
 
   updateConfig(partial: Partial<PlatformConfig>): void {
-    this.config = {
+    const previous = this.config
+    const next: PlatformConfig = {
+      channel: {
+        ...this.config.channel,
+        ...partial.channel,
+      },
+      qqbot: { ...this.config.qqbot, ...partial.qqbot },
       ws: { ...this.config.ws, ...partial.ws },
       tts: { ...this.config.tts, ...partial.tts },
       voiceReply: { ...this.config.voiceReply, ...partial.voiceReply },
@@ -306,7 +329,14 @@ class ConfigManager {
         enabledAI: partial.school?.enabledAI ?? this.config.school?.enabledAI ?? true,
       },
     }
+    this.config = next
+    const changedKeys = this.diffConfigs(previous, next)
     writeFileSync(CONFIG_PATH, JSON.stringify(this.config, null, 2), 'utf-8')
+    if (changedKeys.length > 0) {
+      for (const listener of this.listeners) {
+        listener(next, changedKeys)
+      }
+    }
   }
 
   onUpdate(listener: ConfigChangeListener): () => void {
@@ -324,8 +354,15 @@ class ConfigManager {
   resetConfig(): PlatformConfig {
     // 从模板恢复默认配置
     const template = this.loadTemplate()
+    const previous = this.config
     writeFileSync(CONFIG_PATH, JSON.stringify(template, null, 2), 'utf-8')
     this.config = template
+    const changedKeys = this.diffConfigs(previous, template)
+    if (changedKeys.length > 0) {
+      for (const listener of this.listeners) {
+        listener(template, changedKeys)
+      }
+    }
     return { ...this.config }
   }
 
