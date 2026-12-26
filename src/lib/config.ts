@@ -4,6 +4,14 @@ import { join } from 'path'
 import type { PlatformConfig, CommandDefinition } from '@/types/napcat'
 import { initializeDatabase } from './db/init'
 
+/** 配置接口返回给前端的密钥脱敏占位符（与设置页展示风格一致） */
+export const MASKED_SECRET = '••••••••'
+
+/** 判断提交值是否为脱敏占位符（兼容历史 '***' 与当前圆点掩码） */
+export function isMaskedSecretValue(value: unknown): boolean {
+  return value === '***' || value === MASKED_SECRET
+}
+
 /**
  * 合并默认命令定义与用户自定义定义
  * 以默认定义为基础，用用户同名项覆盖，再追加用户独有的项
@@ -23,6 +31,14 @@ const CONFIG_PATH = join(process.cwd(), 'data', 'config.json')
 const TEMPLATE_PATH = join(process.cwd(), 'data', 'config.template.json')
 
 const DEFAULT_CONFIG: PlatformConfig = {
+  channel: {
+    active: 'qqbot',
+    switcherEnabled: false,
+  },
+  qqbot: {
+    appId: '',
+    clientSecret: '',
+  },
   ws: {
     url: '',
     token: '',
@@ -218,6 +234,11 @@ class ConfigManager {
         }
       }
       return {
+        channel: {
+          active: parsed.channel?.active === 'napcat' ? 'napcat' : 'qqbot',
+          switcherEnabled: parsed.channel?.switcherEnabled === true,
+        },
+        qqbot: { ...DEFAULT_CONFIG.qqbot, ...parsed.qqbot },
         ws: { ...DEFAULT_CONFIG.ws, ...parsed.ws },
         tts: { ...DEFAULT_CONFIG.tts, ...parsed.tts },
         voiceReply: { ...DEFAULT_CONFIG.voiceReply, ...parsed.voiceReply },
@@ -264,6 +285,10 @@ class ConfigManager {
 
   private diffConfigs(old: PlatformConfig, curr: PlatformConfig): string[] {
     const keys: string[] = []
+    if (old.channel?.active !== curr.channel?.active) keys.push('channel.active')
+    if (old.channel?.switcherEnabled !== curr.channel?.switcherEnabled) keys.push('channel.switcherEnabled')
+    if (old.qqbot?.appId !== curr.qqbot?.appId) keys.push('qqbot.appId')
+    if (old.qqbot?.clientSecret !== curr.qqbot?.clientSecret) keys.push('qqbot.clientSecret')
     if (old.ws.url !== curr.ws.url) keys.push('ws.url')
     if (old.ws.token !== curr.ws.token) keys.push('ws.token')
     if (old.ws.reconnect !== curr.ws.reconnect) keys.push('ws.reconnect')
@@ -292,7 +317,13 @@ class ConfigManager {
   }
 
   updateConfig(partial: Partial<PlatformConfig>): void {
-    this.config = {
+    const previous = this.config
+    const next: PlatformConfig = {
+      channel: {
+        ...this.config.channel,
+        ...partial.channel,
+      },
+      qqbot: { ...this.config.qqbot, ...partial.qqbot },
       ws: { ...this.config.ws, ...partial.ws },
       tts: { ...this.config.tts, ...partial.tts },
       voiceReply: { ...this.config.voiceReply, ...partial.voiceReply },
@@ -306,7 +337,14 @@ class ConfigManager {
         enabledAI: partial.school?.enabledAI ?? this.config.school?.enabledAI ?? true,
       },
     }
+    this.config = next
+    const changedKeys = this.diffConfigs(previous, next)
     writeFileSync(CONFIG_PATH, JSON.stringify(this.config, null, 2), 'utf-8')
+    if (changedKeys.length > 0) {
+      for (const listener of this.listeners) {
+        listener(next, changedKeys)
+      }
+    }
   }
 
   onUpdate(listener: ConfigChangeListener): () => void {
@@ -317,15 +355,29 @@ class ConfigManager {
   }
 
   getMaskedConfig(): PlatformConfig {
-    // Return full config — frontend handles masking and reveal
-    return { ...this.config }
+    // qqbot.clientSecret 不在 GET /api/config 中明文返回；前端提交掩码时由 POST 路由保留原值
+    const clientSecret = this.config.qqbot?.clientSecret
+    return {
+      ...this.config,
+      qqbot: {
+        ...this.config.qqbot,
+        clientSecret: typeof clientSecret === 'string' && clientSecret.trim() ? MASKED_SECRET : '',
+      },
+    }
   }
 
   resetConfig(): PlatformConfig {
     // 从模板恢复默认配置
     const template = this.loadTemplate()
+    const previous = this.config
     writeFileSync(CONFIG_PATH, JSON.stringify(template, null, 2), 'utf-8')
     this.config = template
+    const changedKeys = this.diffConfigs(previous, template)
+    if (changedKeys.length > 0) {
+      for (const listener of this.listeners) {
+        listener(template, changedKeys)
+      }
+    }
     return { ...this.config }
   }
 

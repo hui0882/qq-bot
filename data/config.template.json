@@ -1,4 +1,12 @@
 {
+  "channel": {
+    "active": "qqbot",
+    "switcherEnabled": false
+  },
+  "qqbot": {
+    "appId": "",
+    "clientSecret": ""
+  },
   "ws": {
     "url": "",
     "token": "",

@@ -62,7 +62,7 @@ function applyTextToolCallRecovery(res: LLMResponse): void {
  * 使用 Memory Manager 构建上下文（用户画像 + 摘要 + 最近消息 + 相关记忆）
  */
 export async function processAIMessage(
-  userId: number,
+  userId: string | number,
   userMessage: string,
   replyType: 'text' | 'voice',
   globalConfig: AIConfig,
@@ -371,14 +371,14 @@ function buildMemoryPrompt(context: {
 /**
  * 清除用户 AI 上下文（保留兼容）
  */
-export function clearUserAIContext(userId: number): void {
+export function clearUserAIContext(userId: string | number): void {
   memoryManager.clearAll(String(userId))
 }
 
 /**
  * 仅清除对话记忆（保留画像和长期记忆）
  */
-export function clearUserConversation(userId: number): void {
+export function clearUserConversation(userId: string | number): void {
   memoryManager.clearConversation(String(userId))
 }
 

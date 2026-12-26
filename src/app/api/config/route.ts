@@ -1,6 +1,6 @@
 // src/app/api/config/route.ts
 import { NextRequest, NextResponse } from 'next/server'
-import { configManager } from '@/lib/config'
+import { configManager, isMaskedSecretValue } from '@/lib/config'
 import { validateAuth } from '@/lib/auth'
 
 export async function GET() {
@@ -20,12 +20,38 @@ export async function POST(request: NextRequest) {
 
     // Build safe partial config, filtering out masked tokens
     const safePartial: Record<string, unknown> = {}
+    const currentConfig = configManager.getConfig()
+
+    // 通道配置：switcherEnabled 只允许在配置文件中修改，Web 端不可改
+    if (body.channel) {
+      const channel = body.channel as Record<string, unknown>
+      if (channel.active !== 'qqbot' && channel.active !== 'napcat') {
+        return NextResponse.json({ success: false, message: 'Invalid channel' }, { status: 400 })
+      }
+      if (channel.active === 'napcat' && currentConfig.channel?.switcherEnabled !== true) {
+        return NextResponse.json(
+          { success: false, message: 'NapCat channel is disabled (set channel.switcherEnabled=true in config file)' },
+          { status: 403 },
+        )
+      }
+      safePartial.channel = { active: channel.active }
+    }
+
+    if (body.qqbot) {
+      const qqbot = body.qqbot as Record<string, unknown>
+      const qqbotClean: Record<string, unknown> = { ...qqbot }
+      // clientSecret 为掩码或未提供时不覆盖已有值
+      if (qqbot.clientSecret === undefined || isMaskedSecretValue(qqbot.clientSecret)) {
+        delete qqbotClean.clientSecret
+      }
+      safePartial.qqbot = qqbotClean
+    }
 
     if (body.ws) {
       const ws = body.ws as Record<string, unknown>
       const wsClean: Record<string, unknown> = { ...ws }
       // Only include token if it's provided and not masked
-      if (ws.token === '***' || ws.token === '••••••••' || ws.token === undefined) {
+      if (ws.token === undefined || isMaskedSecretValue(ws.token)) {
         delete wsClean.token
       }
       safePartial.ws = wsClean
@@ -34,7 +60,7 @@ export async function POST(request: NextRequest) {
     if (body.tts) {
       const tts = body.tts as Record<string, unknown>
       const ttsClean: Record<string, unknown> = { ...tts }
-      if (tts.apiKey === '***' || tts.apiKey === '••••••••' || tts.apiKey === undefined) {
+      if (tts.apiKey === undefined || isMaskedSecretValue(tts.apiKey)) {
         delete ttsClean.apiKey
       }
       safePartial.tts = ttsClean
@@ -51,7 +77,7 @@ export async function POST(request: NextRequest) {
     if (body.auth) {
       const auth = body.auth as Record<string, unknown>
       // Only include auth if token is not masked
-      if (auth.token && auth.token !== '***' && auth.token !== '••••••••') {
+      if (auth.token && !isMaskedSecretValue(auth.token)) {
         safePartial.auth = auth
       }
     }
@@ -68,7 +94,7 @@ export async function POST(request: NextRequest) {
       const ai = body.ai as Record<string, unknown>
       const aiClean: Record<string, unknown> = { ...ai }
       // Only include apiKey if it's provided and not masked
-      if (ai.apiKey === '••••••••' || ai.apiKey === '***' || ai.apiKey === undefined) {
+      if (ai.apiKey === undefined || isMaskedSecretValue(ai.apiKey)) {
         delete aiClean.apiKey
       }
       safePartial.ai = aiClean

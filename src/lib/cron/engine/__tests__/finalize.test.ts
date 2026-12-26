@@ -30,6 +30,16 @@ vi.mock('../../../logger', () => ({
   },
 }))
 
+vi.mock('../../../config', () => ({
+  configManager: {
+    getConfig: () => ({
+      channel: { active: 'napcat', switcherEnabled: true },
+      tts: { format: 'wav' },
+    }),
+    onUpdate: vi.fn(),
+  },
+}))
+
 vi.mock('../../../napcat-ws', () => ({
   napcatWS: {
     sendAction: mockSendAction,
@@ -267,8 +277,8 @@ describe('finalizeExecution - 失败路径', () => {
     // 失败通知：429 友好文案
     expect(mockSendAction).toHaveBeenCalledTimes(1)
     const [action, params] = mockSendAction.mock.calls[0]
-    expect(action).toBe('send_private_msg')
-    expect(params.user_id).toBe(10001)
+    expect(action).toBe('send_msg')
+    expect(params.user_id).toBe('10001')
     const text = params.message[0].data.text as string
     expect(text).toContain('单次任务')
     expect(text).toContain('当前使用人数较多，请稍后再试')

@@ -8,6 +8,14 @@ interface ConnectionInfo { status: string; connectedAt: number | null; reconnect
 interface LoginInfo { user_id: number; nickname: string }
 interface StatusInfo { online: boolean; good: boolean }
 interface VersionInfo { app_name: string; app_version: string; protocol_version: string }
+interface ChannelState {
+  active: 'qqbot' | 'napcat'
+  configured: 'qqbot' | 'napcat'
+  switcherEnabled: boolean
+  qqbotStatus: string
+  qqbotConfigured: boolean
+  napcatStatus: string
+}
 
 export default function DashboardPage() {
   const [connInfo, setConnInfo] = useState<ConnectionInfo | null>(null)
@@ -16,6 +24,19 @@ export default function DashboardPage() {
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null)
   const [loading, setLoading] = useState(true)
   const [apiError, setApiError] = useState<string | null>(null)
+  const [channelState, setChannelState] = useState<ChannelState | null>(null)
+
+  const loadChannel = async () => {
+    try {
+      const res = await fetch('/api/channel')
+      const data = await res.json()
+      if (data.success) {
+        setChannelState(data.data)
+        return data.data as ChannelState
+      }
+    } catch { /* ignore */ }
+    return null
+  }
 
   const callApi = async (action: string) => {
     const res = await fetch('/api/ws', {
@@ -50,26 +71,90 @@ export default function DashboardPage() {
   }
 
   useEffect(() => {
-    const eventSource = new EventSource('/api/events')
-    eventSource.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data)
-        if (msg.type === 'connection_status') {
-          setConnInfo(msg.data)
-          if (msg.data?.status === 'connected') loadData()
-          else if (msg.data?.status === 'disconnected' || msg.data?.status === 'error') {
-            setLoading(false)
-            setApiError('WebSocket 未连接 — 请检查连接配置')
+    let eventSource: EventSource | null = null
+    let cancelled = false
+
+    const init = async () => {
+      const state = await loadChannel()
+      if (cancelled) return
+      // 默认走 QQ 官方机器人通道，不展示 NapCat 连接状态
+      if (state?.active === 'qqbot') {
+        setLoading(false)
+        return
+      }
+
+      eventSource = new EventSource('/api/events')
+      eventSource.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data)
+          if (msg.type === 'connection_status') {
+            setConnInfo(msg.data)
+            if (msg.data?.status === 'connected') loadData()
+            else if (msg.data?.status === 'disconnected' || msg.data?.status === 'error') {
+              setLoading(false)
+              setApiError('WebSocket 未连接 — 请检查连接配置')
+            }
           }
-        }
-      } catch { /* ignore */ }
+        } catch { /* ignore */ }
+      }
+      loadData()
     }
-    loadData()
-    return () => eventSource.close()
+    void init()
+    return () => {
+      cancelled = true
+      eventSource?.close()
+    }
   }, [])
 
   const isConnected = connInfo?.status === 'connected'
   const isError = connInfo?.status === 'error' || connInfo?.status === 'disconnected'
+
+  if (channelState?.active === 'qqbot') {
+    const statusText: Record<string, string> = {
+      connected: '已连接',
+      connecting: '连接中',
+      disconnected: '未连接',
+      error: '连接异常',
+    }
+    return (
+      <div className="space-y-6 animate-fade-in">
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight">状态监控</h1>
+            <p className="text-sm text-muted-foreground mt-1">QQ 官方机器人通道</p>
+          </div>
+          <button
+            onClick={async () => {
+              const state = await loadChannel()
+              if (state?.active === 'napcat') window.location.reload()
+            }}
+            className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition-colors shadow-sm"
+          >
+            ↻ 刷新
+          </button>
+        </div>
+
+        <div className="rounded-xl border bg-card p-6 shadow-sm">
+          <div className="flex items-center gap-3 mb-4">
+            <div className={`flex h-12 w-12 items-center justify-center rounded-xl ${channelState.qqbotStatus === 'connected' ? 'bg-emerald-500/10' : 'bg-red-500/10'}`}>
+              <span className="text-2xl">{channelState.qqbotStatus === 'connected' ? '🟢' : '🔴'}</span>
+            </div>
+            <div>
+              <h3 className="text-sm font-medium text-muted-foreground">QQ 官方机器人</h3>
+              <p className={`text-xl font-bold ${channelState.qqbotStatus === 'connected' ? 'text-emerald-600' : 'text-red-600'}`}>
+                {statusText[channelState.qqbotStatus] || channelState.qqbotStatus}
+              </p>
+            </div>
+          </div>
+          <div className="space-y-2 text-sm text-muted-foreground">
+            <p>通道：QQ 官方机器人</p>
+            <p>凭证：{channelState.qqbotConfigured ? '已配置 AppID / ClientSecret' : '未配置（请在设置页填写）'}</p>
+            <p>NapCat 通道：{channelState.switcherEnabled ? `可切换（当前 ${channelState.napcatStatus}）` : '已停用'}</p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   if (loading && !connInfo) return <PageLoading text="连接 NapCat 服务中..." />
 

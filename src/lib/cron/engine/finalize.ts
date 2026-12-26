@@ -19,7 +19,9 @@ import { updateTask, updateTaskRunResult, incrementRunCount } from '../store'
 import { rowToEngineTask } from './row-to-task'
 import { db } from '../../db'
 import { logger } from '../../logger'
-import { napcatWS } from '../../napcat-ws'
+import { configManager } from '../../config'
+import { sendText } from '../../channel/sender'
+import { resolveEffectiveChannel } from '../../channel/policy'
 
 /** 收尾选项 */
 export interface FinalizeOptions {
@@ -181,15 +183,14 @@ async function notifyTaskFailure(
   }
 
   try {
-    const resp = await napcatWS.sendAction('send_private_msg', {
-      user_id: Number(task.userId),
-      message: [{ type: 'text', data: { text } }],
-    })
-    const ok = resp.status === 'ok'
+    const channel = resolveEffectiveChannel(configManager.getConfig())
+    const result = await sendText(channel, { scene: 'private', userId: task.userId }, text)
+    const ok = result.ok
     logger.logSystem('cron.failure_notify', {
       ...logBase,
+      channel,
       success: ok,
-      error: ok ? undefined : resp.message,
+      error: ok ? undefined : result.message,
     })
     return ok
   } catch (err) {

@@ -4,7 +4,7 @@
 import type { CommandDefinition } from '@/types/napcat'
 
 export interface CommandContext {
-  userId: number
+  userId: string | number
   rawText: string
   commandName: string
   args: string[]

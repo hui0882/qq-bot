@@ -82,7 +82,7 @@ export interface ToolResult {
 /**
  * 执行工具调用，返回结果
  */
-export async function executeToolCall(userId: number, toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
+export async function executeToolCall(userId: string | number, toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
   switch (toolName) {
     case 'set_prompt': {
       const content = args.content as string

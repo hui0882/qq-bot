@@ -94,6 +94,7 @@ function textToolCallBlock(): string {
 describe('executeTask - 文本调用块过滤', () => {
   beforeEach(() => {
     mockGetConfig.mockReturnValue({
+      channel: { active: 'napcat', switcherEnabled: true },
       ai: {
         enabled: true,
         systemPrompt: '全局系统提示词',

@@ -227,9 +227,27 @@ export interface AIConfig {
   systemPrompt: string
 }
 
+// ============ 通道配置 ============
+
+export type ActiveChannel = 'qqbot' | 'napcat'
+
+export interface ChannelConfig {
+  /** 当前选择的通道（switcherEnabled=false 时强制走 qqbot） */
+  active: ActiveChannel
+  /** 是否允许在 Web 设置页切换通道；仅支持在配置文件中修改 */
+  switcherEnabled: boolean
+}
+
+export interface QQBotConfig {
+  appId: string
+  clientSecret: string
+}
+
 // ============ 平台配置 ============
 
 export interface PlatformConfig {
+  channel: ChannelConfig
+  qqbot: QQBotConfig
   ws: {
     url: string
     token: string

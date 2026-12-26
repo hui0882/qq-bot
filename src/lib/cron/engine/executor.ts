@@ -12,13 +12,14 @@
 
 import type { TaskExecution, ExecutionResult } from './types'
 import { configManager } from '../../config'
-import { napcatWS } from '../../napcat-ws'
 import { logger } from '../../logger'
+import { sendText, sendVoice } from '../../channel/sender'
+import { resolveEffectiveChannel } from '../../channel/policy'
 import { callLLM } from '../../ai/llm-client'
 import { extractTextToolCalls } from '../../ai/tool-call-recovery'
 import { getUserAIConfig } from '../../db/queries/ai'
 import { textToSpeech } from '../../tts'
-import { readFileSync, unlinkSync } from 'fs'
+import { unlinkSync } from 'fs'
 
 // ============ 常量配置 ============
 
@@ -295,8 +296,7 @@ async function callAIWithTimeout(
     throw new Error('AI 未启用，请在配置中启用 AI')
   }
 
-  const userIdNum = Number(context.userId)
-  const userAiConfig = !isNaN(userIdNum) ? getUserAIConfig(userIdNum) : null
+  const userAiConfig = getUserAIConfig(context.userId)
 
   const baseUrl = userAiConfig?.base_url || config.ai.baseUrl
   const apiKey = userAiConfig?.api_key || config.ai.apiKey
@@ -381,7 +381,7 @@ async function sendResultWithRetry(
 /**
  * 发送消息给用户
  *
- * 通过 WebSocket 发送私聊消息。
+ * 通过当前生效通道发送私聊消息。
  * 支持纯文本和语音两种输出格式。
  */
 async function sendToUser(
@@ -389,34 +389,23 @@ async function sendToUser(
   content: string,
   outputFormat: 'text' | 'voice' = 'text',
 ): Promise<void> {
+  const channel = resolveEffectiveChannel(configManager.getConfig())
+  const target = { scene: 'private' as const, userId }
+
   // 语音输出：先 TTS 转语音
   if (outputFormat === 'voice') {
     const ttsResult = await textToSpeech(content)
     if (ttsResult.success && ttsResult.audioPath) {
       try {
-        const audioBuffer = readFileSync(ttsResult.audioPath)
-        const base64Audio = audioBuffer.toString('base64')
-        const config = configManager.getConfig()
-        const format = config.tts?.format || 'wav'
-        const mimeType = format === 'mp3' ? 'audio/mpeg' : `audio/${format}`
-
-        const result = await napcatWS.sendAction('send_private_msg', {
-          user_id: Number(userId),
-          message: [
-            {
-              type: 'record',
-              data: { file: `data:${mimeType};base64,${base64Audio}` },
-            },
-          ],
-        })
-
-        if (result.status !== 'ok') {
+        const result = await sendVoice(channel, target, ttsResult.audioPath)
+        if (!result.ok) {
           throw new Error(`发送语音消息失败: ${result.message}`)
         }
         return
       } catch (err) {
         logger.logSystem('CronEngine.Executor: voice_fallback', {
           userId,
+          channel,
           error: err instanceof Error ? err.message : String(err),
         })
         // TTS 或发送失败时回退到文本
@@ -427,17 +416,8 @@ async function sendToUser(
   }
 
   // 默认：文本输出
-  const result = await napcatWS.sendAction('send_private_msg', {
-    user_id: Number(userId),
-    message: [
-      {
-        type: 'text',
-        data: { text: content },
-      },
-    ],
-  })
-
-  if (result.status !== 'ok') {
+  const result = await sendText(channel, target, content)
+  if (!result.ok) {
     throw new Error(`发送消息失败: ${result.message}`)
   }
 }
