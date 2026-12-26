@@ -2,7 +2,10 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { Alert } from '@heroui/react'
+import { ChevronRight, Users, X } from 'lucide-react'
 import { UserQueryPanel } from '@/components/user-query-panel'
+import { isContactsNavVisible } from '@/lib/ui/channel'
 
 interface Friend {
   user_id: number
@@ -50,6 +53,20 @@ export default function ContactsPage() {
   const [pendingRequests, setPendingRequests] = useState<Array<{
     flag: string; userId: number; nickname: string; comment: string; timestamp: number
   }>>([])
+  // 官方 QQ 机器人单聊模式下（switcherEnabled=false）直访本页时的友好提示
+  const [showOfficialModeHint, setShowOfficialModeHint] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/channel')
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return
+        setShowOfficialModeHint(Boolean(data?.success && !isContactsNavVisible(data.data)))
+      })
+      .catch(() => { /* ignore */ })
+    return () => { cancelled = true }
+  }, [])
 
 
   const loadPendingRequests = async () => {
@@ -152,6 +169,8 @@ export default function ContactsPage() {
     if (tab === 'friends') loadFriends()
     else if (tab === 'groups') loadGroups()
     else if (tab === 'requests') loadPendingRequests()
+    // 既有逻辑：仅随 tab 切换重新加载，保持原始行为不变
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab])
 
   const filteredFriends = friends.filter(
@@ -171,28 +190,28 @@ export default function ContactsPage() {
     if (target.type === 'friend') {
       return [
         {
-          label: '💬 发送消息',
+          label: '发送消息',
           action: 'send_msg',
           params: { message_type: 'private', user_id: String(target.id) },
           description: `向 ${target.name} 发送私聊消息`,
           needsInput: [{ key: 'text', label: '消息内容', placeholder: '输入要发送的消息...', type: 'textarea' }],
         },
         {
-          label: '🗑️ 删除好友',
+          label: '删除好友',
           action: 'delete_friend',
           params: { user_id: String(target.id) },
           description: `删除好友 ${target.name} (${target.id})`,
           confirm: `确定要删除好友 ${target.name} 吗？`,
         },
         {
-          label: '✏️ 设置备注',
+          label: '设置备注',
           action: 'set_friend_remark',
           params: { user_id: String(target.id) },
           description: `设置好友 ${target.name} 的备注`,
           needsInput: [{ key: 'remark', label: '备注名', placeholder: '输入新的备注名...' }],
         },
         {
-          label: 'ℹ️ 获取信息',
+          label: '获取信息',
           action: 'get_stranger_info',
           params: { user_id: String(target.id) },
           description: `获取 ${target.name} 的详细信息`,
@@ -202,21 +221,21 @@ export default function ContactsPage() {
     if (target.type === 'group') {
       return [
         {
-          label: '💬 发送群消息',
+          label: '发送群消息',
           action: 'send_msg',
           params: { message_type: 'group', group_id: String(target.id) },
           description: `向群 ${target.name} 发送消息`,
           needsInput: [{ key: 'text', label: '消息内容', placeholder: '输入要发送的消息...', type: 'textarea' }],
         },
         {
-          label: '✏️ 设置群名',
+          label: '设置群名',
           action: 'set_group_name',
           params: { group_id: String(target.id) },
           description: `修改群 ${target.name} 的名称`,
           needsInput: [{ key: 'group_name', label: '新群名', placeholder: '输入新的群名...' }],
         },
         {
-          label: '📢 发送群公告',
+          label: '发送群公告',
           action: '_send_group_notice',
           params: { group_id: String(target.id) },
           description: `向群 ${target.name} 发送公告`,
@@ -225,14 +244,14 @@ export default function ContactsPage() {
           ],
         },
         {
-          label: '🚪 退出群聊',
+          label: '退出群聊',
           action: 'set_group_leave',
           params: { group_id: String(target.id) },
           description: `退出群 ${target.name}`,
           confirm: `确定要退出群 ${target.name} 吗？`,
         },
         {
-          label: '👥 获取群信息',
+          label: '获取群信息',
           action: 'get_group_info',
           params: { group_id: String(target.id) },
           description: `获取群 ${target.name} 的详细信息`,
@@ -242,14 +261,14 @@ export default function ContactsPage() {
     if (target.type === 'member') {
       return [
         {
-          label: '💬 发送私聊消息',
+          label: '发送私聊消息',
           action: 'send_msg',
           params: { message_type: 'private', user_id: String(target.id) },
           description: `向 ${target.name} 发送私聊消息`,
           needsInput: [{ key: 'text', label: '消息内容', placeholder: '输入要发送的消息...', type: 'textarea' }],
         },
         {
-          label: '👢 踢出群聊',
+          label: '踢出群聊',
           action: 'set_group_kick',
           params: { group_id: String(target.groupId), user_id: String(target.id) },
           description: `将 ${target.name} 踢出群 ${target.groupName}`,
@@ -257,28 +276,28 @@ export default function ContactsPage() {
           needsInput: [{ key: 'reject_add_request', label: '是否拒绝再次加群', placeholder: 'false', type: 'text' }],
         },
         {
-          label: '🔇 禁言',
+          label: '禁言',
           action: 'set_group_ban',
           params: { group_id: String(target.groupId), user_id: String(target.id) },
           description: `禁言 ${target.name}`,
           needsInput: [{ key: 'duration', label: '禁言时长(秒)', placeholder: '60', type: 'number' }],
         },
         {
-          label: '✏️ 设置群名片',
+          label: '设置群名片',
           action: 'set_group_card',
           params: { group_id: String(target.groupId), user_id: String(target.id) },
           description: `设置 ${target.name} 的群名片`,
           needsInput: [{ key: 'card', label: '群名片', placeholder: '输入新的群名片...' }],
         },
         {
-          label: '🏷️ 设置专属头衔',
+          label: '设置专属头衔',
           action: 'set_group_special_title',
           params: { group_id: String(target.groupId), user_id: String(target.id) },
           description: `设置 ${target.name} 的专属头衔`,
           needsInput: [{ key: 'special_title', label: '专属头衔', placeholder: '输入头衔...' }],
         },
         {
-          label: 'ℹ️ 获取信息',
+          label: '获取信息',
           action: 'get_stranger_info',
           params: { user_id: String(target.id) },
           description: `获取 ${target.name} 的详细信息`,
@@ -312,9 +331,9 @@ export default function ContactsPage() {
     const res = await callApi(selectedAction.action, params)
     if (res.status === 'ok') {
       const dataStr = res.data ? JSON.stringify(res.data) : '操作成功'
-      setActionResult(`✅ 成功: ${dataStr.slice(0, 200)}`)
+      setActionResult(`成功: ${dataStr.slice(0, 200)}`)
     } else {
-      setActionResult(`❌ 失败: ${res.message || 'Unknown error'}`)
+      setActionResult(`失败: ${res.message || 'Unknown error'}`)
     }
     setActionLoading(false)
   }
@@ -327,14 +346,34 @@ export default function ContactsPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <h1 className="text-2xl font-bold">好友 / 群管理</h1>
+    <div className="space-y-6 animate-fade-in">
+      <div className="flex items-center gap-3">
+        <span className="icon-gradient inline-flex size-11 items-center justify-center rounded-2xl">
+          <Users className="size-5" />
+        </span>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">联系人 / 群管理</h1>
+          <p className="mt-0.5 text-sm text-muted">旧 NapCat 通道的好友、群组与成员管理能力</p>
+        </div>
+      </div>
+
+      {showOfficialModeHint && (
+        <Alert status="warning" className="animate-fade-in">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>当前处于 QQ 官方机器人单聊模式</Alert.Title>
+            <Alert.Description>
+              联系人 / 群管理为旧 NapCat 通道功能，当前通道切换器未开启（channel.switcherEnabled = false）。以下为兼容保留的旧版管理入口；如需正常使用，请在配置文件中开启切换器。
+            </Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
 
       <div className="flex gap-2 border-b">
         <button
           onClick={() => { setTab('friends'); setSelectedGroup(null) }}
           className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-            tab === 'friends' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'
+            tab === 'friends' ? 'border-accent text-accent' : 'border-transparent text-muted'
           }`}
         >
           好友列表 ({friends.length})
@@ -342,7 +381,7 @@ export default function ContactsPage() {
         <button
           onClick={() => { setTab('groups'); setSelectedGroup(null) }}
           className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-            tab === 'groups' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'
+            tab === 'groups' ? 'border-accent text-accent' : 'border-transparent text-muted'
           }`}
         >
           群列表 ({groups.length})
@@ -350,15 +389,15 @@ export default function ContactsPage() {
         <button
           onClick={() => { setTab('requests'); setSelectedGroup(null) }}
           className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-            tab === 'requests' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'
+            tab === 'requests' ? 'border-accent text-accent' : 'border-transparent text-muted'
           }`}
         >
-          好友请求 {pendingRequests.length > 0 && <span className="ml-1 rounded-full bg-destructive px-1.5 py-0.5 text-xs text-destructive-foreground">{pendingRequests.length}</span>}
+          好友请求 {pendingRequests.length > 0 && <span className="ml-1 rounded-full bg-danger px-1.5 py-0.5 text-xs text-danger-foreground">{pendingRequests.length}</span>}
         </button>
         <button
           onClick={() => { setTab('users'); setSelectedGroup(null) }}
           className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-            tab === 'users' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'
+            tab === 'users' ? 'border-accent text-accent' : 'border-transparent text-muted'
           }`}
         >
           用户查询
@@ -372,7 +411,7 @@ export default function ContactsPage() {
           placeholder="搜索..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          className="flex h-10 w-64 rounded-md border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+          className="flex h-10 w-64 rounded-md border border-border bg-background px-3 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-focus"
         />
         <button
           onClick={() => {
@@ -380,14 +419,14 @@ export default function ContactsPage() {
             else if (tab === 'groups') loadGroups()
             else if (tab === 'requests') loadPendingRequests()
           }}
-          className="inline-flex items-center justify-center rounded-md border bg-background px-4 py-2 text-sm font-medium hover:bg-accent"
+          className="inline-flex items-center justify-center rounded-md border bg-background px-4 py-2 text-sm font-medium hover:bg-default"
         >
           刷新
         </button>
       </div>
       )}
 
-      {loading && <p className="text-muted-foreground">加载中...</p>}
+      {loading && <p className="text-muted">加载中...</p>}
 
       {tab === 'users' ? (
         <UserQueryPanel />
@@ -399,34 +438,34 @@ export default function ContactsPage() {
             <div className="space-y-2">
               {pendingRequests.length === 0 ? (
                 <div className="rounded-lg border p-8 text-center">
-                  <p className="text-muted-foreground">暂无待处理的好友请求</p>
+                  <p className="text-muted">暂无待处理的好友请求</p>
                 </div>
               ) : (
                 pendingRequests.map((req) => (
                   <div key={req.flag} className="flex items-center justify-between rounded-lg border p-4">
                     <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-sm font-bold text-primary">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft text-sm font-bold text-accent">
                         {req.nickname.charAt(0) || '?'}
                       </div>
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="font-medium">{req.nickname}</span>
-                          <span className="text-xs text-muted-foreground font-mono">{req.userId}</span>
+                          <span className="text-xs text-muted font-mono">{req.userId}</span>
                         </div>
-                        {req.comment && <p className="text-sm text-muted-foreground">验证信息: {req.comment}</p>}
-                        <p className="text-xs text-muted-foreground">{new Date(req.timestamp).toLocaleString('zh-CN')}</p>
+                        {req.comment && <p className="text-sm text-muted">验证信息: {req.comment}</p>}
+                        <p className="text-xs text-muted">{new Date(req.timestamp).toLocaleString('zh-CN')}</p>
                       </div>
                     </div>
                     <div className="flex gap-2">
                       <button
                         onClick={() => handleApprove(req.flag)}
-                        className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+                        className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground hover:bg-accent-hover"
                       >
                         同意
                       </button>
                       <button
                         onClick={() => handleReject(req.flag)}
-                        className="rounded-md border border-destructive px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10"
+                        className="rounded-md border border-danger px-3 py-1.5 text-sm font-medium text-danger hover:bg-danger-soft"
                       >
                         拒绝
                       </button>
@@ -439,7 +478,7 @@ export default function ContactsPage() {
           <>
           <table className="w-full border-collapse">
             <thead>
-              <tr className="border-b text-left text-sm text-muted-foreground">
+              <tr className="border-b text-left text-sm text-muted">
                 {tab === 'friends' ? (
                   <>
                     <th className="p-3">QQ 号</th>
@@ -462,15 +501,15 @@ export default function ContactsPage() {
                 ? filteredFriends.map((f) => (
                     <tr
                       key={f.user_id}
-                      className="border-b hover:bg-muted/50 cursor-pointer"
+                      className="border-b hover:bg-default/50 cursor-pointer"
                       onClick={() => openAction({ type: 'friend', id: f.user_id, name: f.remark || f.nickname })}
                     >
                       <td className="p-3 font-mono text-sm">{f.user_id}</td>
                       <td className="p-3">{f.nickname}</td>
-                      <td className="p-3 text-muted-foreground">{f.remark || '-'}</td>
+                      <td className="p-3 text-muted">{f.remark || '-'}</td>
                       <td className="p-3">
-                        <span className="rounded-md border px-2 py-1 text-xs hover:bg-accent">
-                          操作 ▸
+                        <span className="inline-flex items-center gap-0.5 rounded-md border px-2 py-1 text-xs hover:bg-default">
+                          操作 <ChevronRight className="size-3" />
                         </span>
                       </td>
                     </tr>
@@ -478,8 +517,8 @@ export default function ContactsPage() {
                 : filteredGroups.map((g) => (
                     <tr
                       key={g.group_id}
-                      className={`border-b hover:bg-muted/50 cursor-pointer ${
-                        selectedGroup === g.group_id ? 'bg-muted' : ''
+                      className={`border-b hover:bg-default/50 cursor-pointer ${
+                        selectedGroup === g.group_id ? 'bg-default/60' : ''
                       }`}
                     >
                       <td
@@ -503,7 +542,7 @@ export default function ContactsPage() {
                       <td className="p-3">
                         <button
                           onClick={() => openAction({ type: 'group', id: g.group_id, name: g.group_name })}
-                          className="rounded-md border px-2 py-1 text-xs hover:bg-accent"
+                          className="rounded-md border px-2 py-1 text-xs hover:bg-default"
                         >
                           操作
                         </button>
@@ -523,7 +562,7 @@ export default function ContactsPage() {
               {members.map((m) => (
                 <div
                   key={m.user_id}
-                  className="flex items-center justify-between rounded p-2 text-sm hover:bg-muted/50 cursor-pointer"
+                  className="flex items-center justify-between rounded p-2 text-sm hover:bg-default/50 cursor-pointer"
                   onClick={() => openAction({
                     type: 'member',
                     id: m.user_id,
@@ -533,10 +572,10 @@ export default function ContactsPage() {
                   })}
                 >
                   <div className="flex-1 min-w-0">
-                    <span className="font-mono text-xs text-muted-foreground">{m.user_id}</span>
+                    <span className="font-mono text-xs text-muted">{m.user_id}</span>
                     <span className="ml-2 truncate">{m.card || m.nickname}</span>
                     {m.role && m.role !== 'member' && (
-                      <span className="ml-2 rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary">{m.role}</span>
+                      <span className="ml-2 rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">{m.role}</span>
                     )}
                   </div>
                   <button
@@ -547,7 +586,7 @@ export default function ContactsPage() {
                       groupId: selectedGroup,
                       groupName: selectedGroupName,
                     })}
-                    className="ml-2 rounded-md border px-2 py-1 text-xs hover:bg-accent shrink-0"
+                    className="ml-2 rounded-md border px-2 py-1 text-xs hover:bg-default shrink-0"
                   >
                     操作
                   </button>
@@ -570,14 +609,14 @@ export default function ContactsPage() {
             <div className="flex items-center justify-between border-b p-4">
               <div>
                 <h2 className="text-lg font-semibold">{actionTarget.name}</h2>
-                <p className="text-sm text-muted-foreground">
+                <p className="text-sm text-muted">
                   {actionTarget.type === 'friend' ? `QQ: ${actionTarget.id}` :
                    actionTarget.type === 'group' ? `群号: ${actionTarget.id}` :
                    `成员: ${actionTarget.id}`}
                   {actionTarget.groupName && ` · 群: ${actionTarget.groupName}`}
                 </p>
               </div>
-              <button onClick={() => setActionTarget(null)} className="rounded-md p-2 hover:bg-muted">✕</button>
+              <button onClick={() => setActionTarget(null)} aria-label="关闭" className="rounded-md p-2 hover:bg-default/70"><X className="size-4" /></button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -587,12 +626,12 @@ export default function ContactsPage() {
                   <button
                     key={a.action + JSON.stringify(a.params)}
                     onClick={() => { setSelectedAction(a); setActionInputs({}); setActionResult('') }}
-                    className={`rounded-md border p-3 text-left text-sm hover:bg-accent transition-colors ${
-                      selectedAction === a ? 'border-primary bg-accent' : ''
+                    className={`rounded-md border p-3 text-left text-sm hover:bg-default transition-colors ${
+                      selectedAction === a ? 'border-accent bg-accent-soft' : ''
                     }`}
                   >
                     <div className="font-medium">{a.label}</div>
-                    <div className="text-xs text-muted-foreground mt-1">{a.description}</div>
+                    <div className="text-xs text-muted mt-1">{a.description}</div>
                   </button>
                 ))}
               </div>
@@ -601,7 +640,7 @@ export default function ContactsPage() {
               {selectedAction && (
                 <div className="space-y-3 rounded-lg border p-4">
                   <h3 className="font-medium">{selectedAction.label}</h3>
-                  <p className="text-sm text-muted-foreground">{selectedAction.description}</p>
+                  <p className="text-sm text-muted">{selectedAction.description}</p>
 
                   {selectedAction.needsInput?.map((input) => (
                     <div key={input.key}>
@@ -612,7 +651,7 @@ export default function ContactsPage() {
                           onChange={(e) => setActionInputs({ ...actionInputs, [input.key]: e.target.value })}
                           placeholder={input.placeholder}
                           rows={3}
-                          className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                          className="flex w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
                         />
                       ) : (
                         <input
@@ -620,26 +659,26 @@ export default function ContactsPage() {
                           value={actionInputs[input.key] || ''}
                           onChange={(e) => setActionInputs({ ...actionInputs, [input.key]: e.target.value })}
                           placeholder={input.placeholder}
-                          className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                          className="flex h-10 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
                         />
                       )}
                     </div>
                   ))}
 
                   {selectedAction.confirm && (
-                    <p className="text-sm text-destructive">⚠️ {selectedAction.confirm}</p>
+                    <p className="text-sm text-danger">注意：{selectedAction.confirm}</p>
                   )}
 
                   <button
                     onClick={handleExecute}
                     disabled={actionLoading}
-                    className="inline-flex w-full items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                    className="inline-flex w-full items-center justify-center rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-foreground hover:bg-accent-hover disabled:opacity-50"
                   >
                     {actionLoading ? '执行中...' : '执行'}
                   </button>
 
                   {actionResult && (
-                    <div className="rounded-md bg-muted p-3 text-sm font-mono break-all">
+                    <div className="rounded-md bg-default/60 p-3 text-sm font-mono break-all">
                       {actionResult}
                     </div>
                   )}

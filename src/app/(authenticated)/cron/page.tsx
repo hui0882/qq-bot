@@ -1,7 +1,58 @@
 // src/app/(authenticated)/cron/page.tsx
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Chip,
+  Input,
+  Modal,
+  Skeleton,
+  Spinner,
+  Switch,
+  TextArea,
+  toast,
+} from '@heroui/react'
+import {
+  Activity,
+  CalendarClock,
+  CheckCircle2,
+  Clock3,
+  History,
+  LoaderCircle,
+  MessageSquare,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Timer,
+  Trash2,
+  TriangleAlert,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react'
+import { cn } from '@/lib/utils'
+import {
+  buildCronCreatePayload,
+  buildCronEditUpdates,
+  filterCronTasks,
+  formatCronSchedule,
+  formatTaskDuration,
+  formatTaskTime,
+  getCronCardTimeLine,
+  getCronTaskStatusMeta,
+  getCronTaskType,
+  getCronTaskTypeLabel,
+  getExecutionScheduledAt,
+  getExecutionStatusMeta,
+  isOneTimeCronTask,
+  isTerminalCronTask,
+  summarizeCronTasks,
+  validateCronCreateForm,
+  type ChipTone,
+  type CronTab,
+} from '@/lib/ui/cron'
 
 interface CronTask {
   id: string
@@ -32,19 +83,20 @@ interface CronTask {
 
 interface TaskExecution {
   id: string
-  task_id: string
+  taskId?: string
+  task_id?: string
   status: string
   result?: string
   error?: string
   duration?: number
   attempts: number
-  scheduled_at: number
+  scheduledAt?: number
+  scheduled_at?: number
+  startedAt?: number
   started_at?: number
+  completedAt?: number
   completed_at?: number
 }
-
-/** 任务展示状态：completed/expired=系统终态，paused=用户暂停，pending=单次待执行，active=活跃 */
-type TaskStatus = 'completed' | 'expired' | 'paused' | 'pending' | 'active'
 
 /** 引擎运行状态（GET /api/cron-engine/status 返回的 data） */
 interface EngineStatusInfo {
@@ -55,7 +107,36 @@ interface EngineStatusInfo {
   enabledTasks: number
 }
 
-type TabType = 'all' | 'oneTime' | 'cron' | 'interval'
+interface Notice {
+  text: string
+  tone: 'success' | 'warning' | 'danger' | 'accent' | 'default'
+}
+
+interface CreateForm {
+  name: string
+  schedule: string
+  prompt: string
+  silent: boolean
+  outputFormat: string
+  endTime: string
+}
+
+interface EditForm {
+  name: string
+  schedule: string
+  prompt: string
+  silent: boolean
+  outputFormat: string
+}
+
+const EMPTY_CREATE_FORM: CreateForm = {
+  name: '',
+  schedule: '',
+  prompt: '',
+  silent: false,
+  outputFormat: 'text',
+  endTime: '',
+}
 
 // 带错误处理的 JSON 请求辅助函数
 // 非 2xx 或响应不是 JSON（如 404 返回的 HTML 页面）时返回 null，
@@ -79,70 +160,67 @@ async function fetchJson(url: string, init?: RequestInit): Promise<any | null> {
   }
 }
 
-// ============ Cron 可读化（页面内纯函数，规则与服务端 parser 一致，避免打包服务端模块） ============
-
-/** cron 星期字段 → 中文映射 */
-const WEEKDAY_CN: Record<string, string> = {
-  '0': '周日',
-  '1': '周一',
-  '2': '周二',
-  '3': '周三',
-  '4': '周四',
-  '5': '周五',
-  '6': '周六',
-  '7': '周日',
+const CHIP_COLOR: Record<ChipTone, 'accent' | 'success' | 'warning' | 'danger' | 'default'> = {
+  accent: 'accent',
+  success: 'success',
+  warning: 'warning',
+  danger: 'danger',
+  default: 'default',
 }
 
-/** cron 时/分字段补零为两位（非数字原样返回） */
-function padCronNum(field: string): string {
-  const num = parseInt(field, 10)
-  if (isNaN(num)) return field
-  return num.toString().padStart(2, '0')
+const STAT_ITEMS: { key: keyof ReturnType<typeof summarizeCronTasks>; label: string; tone: string }[] = [
+  { key: 'active', label: '活跃', tone: 'text-success' },
+  { key: 'paused', label: '已暂停', tone: 'text-warning' },
+  { key: 'pending', label: '待执行', tone: 'text-accent' },
+  { key: 'completed', label: '已完成', tone: 'text-foreground' },
+  { key: 'expired', label: '已过期', tone: 'text-muted' },
+]
+
+function ExecutionStatusIcon({ status }: { status: string }) {
+  switch (status) {
+    case 'success':
+      return <CheckCircle2 className="size-4 text-success" />
+    case 'failed':
+      return <XCircle className="size-4 text-danger" />
+    case 'running':
+      return <LoaderCircle className="size-4 animate-spin text-accent" />
+    case 'skipped':
+    case 'cancelled':
+      return <TriangleAlert className="size-4 text-warning" />
+    default:
+      return <Clock3 className="size-4 text-muted" />
+  }
 }
 
-/**
- * 将标准 5 位 cron 表达式转为中文可读描述。
- *
- * 支持：每 N 分钟（*\/N * * * *）、每 N 小时（0 *\/N * * *）、
- * 每天/每周（dow 支持逗号列表）/每月/每年固定时间；其余兜底返回原表达式。
- */
-function cronToReadableLocal(expression: string): string {
-  const trimmed = (expression || '').trim()
-  const fields = trimmed.split(/\s+/)
-  if (fields.length !== 5) return trimmed
-
-  const [minute, hour, dayOfMonth, month, dayOfWeek] = fields
-  const time = `${padCronNum(hour)}:${padCronNum(minute)}`
-
-  // 每 N 分钟
-  if (/^\*\/\d+$/.test(minute) && hour === '*' && dayOfMonth === '*' && month === '*') {
-    return `每 ${minute.slice(2)} 分钟`
-  }
-  // 每 N 小时
-  if (minute === '0' && /^\*\/\d+$/.test(hour) && dayOfMonth === '*' && month === '*') {
-    return `每 ${hour.slice(2)} 小时`
-  }
-  // 每天固定时间
-  if (dayOfMonth === '*' && month === '*' && dayOfWeek === '*') {
-    return `每天 ${time}`
-  }
-  // 每周固定时间（dow 支持逗号列表，如 1,3,5 → 周一/周三/周五）
-  if (dayOfMonth === '*' && month === '*' && dayOfWeek !== '*') {
-    const dow = dayOfWeek.includes(',')
-      ? dayOfWeek.split(',').map(v => WEEKDAY_CN[v.trim()] ?? v).join('/')
-      : WEEKDAY_CN[dayOfWeek] ?? `星期 ${dayOfWeek}`
-    return `每${dow} ${time}`
-  }
-  // 每月固定日期
-  if (dayOfMonth !== '*' && month === '*' && dayOfWeek === '*') {
-    return `每月 ${dayOfMonth} 日 ${time}`
-  }
-  // 每年固定日期
-  if (dayOfMonth !== '*' && month !== '*' && dayOfWeek === '*') {
-    return `每年 ${month} 月 ${dayOfMonth} 日 ${time}`
-  }
-  // 兜底：原表达式
-  return trimmed
+function ExecutionCard({ execution }: { execution: TaskExecution }) {
+  const meta = getExecutionStatusMeta(execution.status)
+  const scheduledAt = getExecutionScheduledAt(execution)
+  return (
+    <div className="soft-panel rounded-2xl p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ExecutionStatusIcon status={execution.status} />
+          <Chip color={CHIP_COLOR[meta.tone]} size="sm" variant="soft">{meta.label}</Chip>
+          <span className="text-xs text-muted">{formatTaskTime(scheduledAt)}</span>
+        </div>
+        <span className="text-xs text-muted">
+          耗时 {formatTaskDuration(execution.duration)} · 尝试 {execution.attempts} 次
+        </span>
+      </div>
+      {execution.result && (
+        <div className="mt-2.5 rounded-xl border border-success/20 bg-success-soft/40 p-2.5 text-xs">
+          <p className="mb-1 font-medium text-success">执行结果</p>
+          <p className="whitespace-pre-wrap text-foreground">{execution.result}</p>
+        </div>
+      )}
+      {execution.error && (
+        <div className="mt-2.5 rounded-xl border border-danger/25 bg-danger-soft/45 p-2.5 text-xs">
+          <p className="mb-1 font-medium text-danger">错误信息</p>
+          <p className="whitespace-pre-wrap text-danger">{execution.error}</p>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function CronPage() {
@@ -151,26 +229,35 @@ export default function CronPage() {
   const [selectedTask, setSelectedTask] = useState<CronTask | null>(null)
   const [executions, setExecutions] = useState<TaskExecution[]>([])
   const [loading, setLoading] = useState(true)
-  const [message, setMessage] = useState('')
-  const [activeTab, setActiveTab] = useState<TabType>('all')
-  const [editingTask, setEditingTask] = useState<CronTask | null>(null)
-  const [editForm, setEditForm] = useState({
-    name: '',
-    schedule: '',
-    prompt: '',
-    silent: false,
-    outputFormat: 'text',
-  })
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [notice, setNotice] = useState<Notice | null>(null)
+  const [activeTab, setActiveTab] = useState<CronTab>('all')
   const [engineStatus, setEngineStatus] = useState<EngineStatusInfo | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+
+  const [runningTaskId, setRunningTaskId] = useState<string | null>(null)
+  const [togglingTaskId, setTogglingTaskId] = useState<string | null>(null)
+
+  // 新建任务
   const [showCreateModal, setShowCreateModal] = useState(false)
-  const [createForm, setCreateForm] = useState({
+  const [createForm, setCreateForm] = useState<CreateForm>(EMPTY_CREATE_FORM)
+  const [creating, setCreating] = useState(false)
+
+  // 编辑任务
+  const [editingTask, setEditingTask] = useState<CronTask | null>(null)
+  const [editForm, setEditForm] = useState<EditForm>({
     name: '',
     schedule: '',
     prompt: '',
     silent: false,
     outputFormat: 'text',
-    endTime: '',
   })
+  const [savingEdit, setSavingEdit] = useState(false)
+
+  // 执行历史弹窗
+  const [historyTask, setHistoryTask] = useState<CronTask | null>(null)
+  const [historyExecutions, setHistoryExecutions] = useState<TaskExecution[]>([])
+  const [historyLoading, setHistoryLoading] = useState(false)
 
   // 加载所有定时任务
   const loadTasks = useCallback(async () => {
@@ -184,22 +271,6 @@ export default function CronPage() {
     }
   }, [])
 
-  useEffect(() => {
-    let cancelled = false
-
-    const load = async () => {
-      setLoading(true)
-      try {
-        await loadTasks()
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    }
-
-    load()
-    return () => { cancelled = true }
-  }, [loadTasks])
-
   // 加载引擎运行状态（健康徽章数据源）
   const loadEngineStatus = useCallback(async () => {
     const data = await fetchJson('/api/cron-engine/status')
@@ -212,11 +283,22 @@ export default function CronPage() {
   }, [])
 
   useEffect(() => {
-    loadEngineStatus()
-  }, [loadEngineStatus])
+    let cancelled = false
+    const load = async () => {
+      setLoading(true)
+      try {
+        await Promise.all([loadTasks(), loadEngineStatus()])
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [loadTasks, loadEngineStatus])
 
   // 获取任务详情
-  const fetchTaskDetail = async (taskId: string) => {
+  const fetchTaskDetail = useCallback(async (taskId: string) => {
+    setDetailLoading(true)
     try {
       const data = await fetchJson(`/api/cron-engine/tasks/${taskId}`)
       if (data && data.success) {
@@ -224,65 +306,98 @@ export default function CronPage() {
         setSelectedTaskId(taskId)
         setExecutions(data.data.executions || [])
       } else {
-        setMessage(data ? data.message : '获取任务详情失败')
-        setSelectedTask(null)
-        setSelectedTaskId(null)
+        setNotice({ text: data ? data.message : '获取任务详情失败', tone: 'danger' })
       }
     } catch {
-      setMessage('获取任务详情失败')
+      setNotice({ text: '获取任务详情失败', tone: 'danger' })
+    } finally {
+      setDetailLoading(false)
+    }
+  }, [])
+
+  // 立即执行（立即试跑）
+  const handleRun = async (task: CronTask) => {
+    setRunningTaskId(task.id)
+    try {
+      const data = await fetchJson(`/api/cron-engine/tasks/${task.id}/run`, { method: 'POST' })
+      if (!data) {
+        setNotice({ text: '执行失败', tone: 'danger' })
+        toast.danger('立即试跑失败', { description: '请求异常或服务不可用' })
+        return
+      }
+      if (data.success) {
+        const failed = data.data?.status === 'failed'
+        if (failed) {
+          toast.danger(data.message || '任务执行失败', {
+            description: data.data?.error || '请展开任务详情查看执行日志',
+          })
+          setNotice({ text: data.data?.error || data.message || '任务执行失败', tone: 'danger' })
+        } else {
+          toast.success(data.message || '任务执行完成', {
+            description: data.data?.result ? String(data.data.result).slice(0, 80) : undefined,
+          })
+          setNotice({ text: data.message || '任务执行完成', tone: 'success' })
+        }
+        await Promise.all([loadTasks(), loadEngineStatus()])
+        if (selectedTaskId === task.id) await fetchTaskDetail(task.id)
+        if (historyTask?.id === task.id) await loadHistory(task.id)
+      } else {
+        setNotice({ text: data.message || '执行失败', tone: 'danger' })
+        toast.danger(data.message || '执行失败')
+      }
+    } catch {
+      setNotice({ text: '执行失败', tone: 'danger' })
+      toast.danger('立即试跑失败')
+    } finally {
+      setRunningTaskId(null)
     }
   }
 
-  // 操作任务
-  const handleToggle = async (taskId: string) => {
+  // 启停切换
+  const handleToggle = async (task: CronTask) => {
+    setTogglingTaskId(task.id)
     try {
-      const data = await fetchJson(`/api/cron-engine/tasks/${taskId}/toggle`, {
-        method: 'POST',
-      })
-      setMessage(data ? data.message : '操作失败')
+      const data = await fetchJson(`/api/cron-engine/tasks/${task.id}/toggle`, { method: 'POST' })
       if (data && data.success) {
-        await loadTasks()
-        if (selectedTaskId === taskId) fetchTaskDetail(taskId)
+        toast.success(data.message || '操作成功', { description: task.name })
+        setNotice({ text: data.message || '操作成功', tone: 'success' })
+        await Promise.all([loadTasks(), loadEngineStatus()])
+        if (selectedTaskId === task.id) await fetchTaskDetail(task.id)
+      } else {
+        const msg = data ? data.message : '操作失败'
+        setNotice({ text: msg, tone: 'danger' })
+        toast.danger(msg)
       }
     } catch {
-      setMessage('操作失败')
-    }
-  }
-
-  // 立即执行
-  const handleRun = async (taskId: string) => {
-    try {
-      const data = await fetchJson(`/api/cron-engine/tasks/${taskId}/run`, {
-        method: 'POST',
-      })
-      setMessage(data ? data.message : '执行失败')
-      if (data && data.success) {
-        await loadTasks()
-        if (selectedTaskId === taskId) fetchTaskDetail(taskId)
-      }
-    } catch {
-      setMessage('执行失败')
+      setNotice({ text: '操作失败', tone: 'danger' })
+      toast.danger('操作失败')
+    } finally {
+      setTogglingTaskId(null)
     }
   }
 
   // 删除任务
-  const handleDelete = async (taskId: string, taskName: string) => {
-    if (!confirm(`确定删除「${taskName}」?`)) return
+  const handleDelete = async (task: CronTask) => {
+    if (!window.confirm(`确定删除「${task.name}」?`)) return
     try {
-      const data = await fetchJson(`/api/cron-engine/tasks/${taskId}`, {
-        method: 'DELETE',
-      })
-      setMessage(data ? data.message : '删除失败')
+      const data = await fetchJson(`/api/cron-engine/tasks/${task.id}`, { method: 'DELETE' })
       if (data && data.success) {
-        await loadTasks()
-        if (selectedTaskId === taskId) {
+        toast.success(data.message || '删除成功')
+        setNotice({ text: data.message || '删除成功', tone: 'success' })
+        await Promise.all([loadTasks(), loadEngineStatus()])
+        if (selectedTaskId === task.id) {
           setSelectedTask(null)
           setSelectedTaskId(null)
           setExecutions([])
         }
+      } else {
+        const msg = data ? data.message : '删除失败'
+        setNotice({ text: msg, tone: 'danger' })
+        toast.danger(msg)
       }
     } catch {
-      setMessage('删除失败')
+      setNotice({ text: '删除失败', tone: 'danger' })
+      toast.danger('删除失败')
     }
   }
 
@@ -301,454 +416,687 @@ export default function CronPage() {
   // 提交编辑
   const handleEditSubmit = async () => {
     if (!editingTask) return
+    const updates = buildCronEditUpdates(editingTask, editForm)
+    if (Object.keys(updates).length === 0) {
+      toast.info('没有修改任何内容')
+      setEditingTask(null)
+      return
+    }
+    setSavingEdit(true)
     try {
-      const updates: Record<string, any> = {}
-      if (editForm.name !== editingTask.name) updates.name = editForm.name
-      if (editForm.schedule !== editingTask.scheduleRaw) updates.schedule = editForm.schedule
-      if (editForm.prompt !== editingTask.prompt) updates.prompt = editForm.prompt
-      if (editForm.silent !== editingTask.silent) updates.silent = editForm.silent
-      if (editForm.outputFormat !== editingTask.outputFormat) updates.outputFormat = editForm.outputFormat
-
-      if (Object.keys(updates).length === 0) {
-        setMessage('没有修改任何内容')
-        setEditingTask(null)
-        return
-      }
-
       const data = await fetchJson(`/api/cron-engine/tasks/${editingTask.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
       })
-      setMessage(data ? data.message : '更新任务失败')
       if (data && data.success) {
-        await loadTasks()
-        if (selectedTaskId === editingTask.id) fetchTaskDetail(editingTask.id)
+        toast.success(data.message || '任务更新成功', { description: editingTask.name })
+        setNotice({ text: data.message || '任务更新成功', tone: 'success' })
+        await Promise.all([loadTasks(), loadEngineStatus()])
+        if (selectedTaskId === editingTask.id) await fetchTaskDetail(editingTask.id)
         setEditingTask(null)
+      } else {
+        const msg = data ? data.message : '更新任务失败'
+        setNotice({ text: msg, tone: 'danger' })
+        toast.danger(msg)
       }
     } catch {
-      setMessage('更新任务失败')
+      setNotice({ text: '更新任务失败', tone: 'danger' })
+      toast.danger('更新任务失败')
+    } finally {
+      setSavingEdit(false)
     }
+  }
+
+  // 打开新建弹窗
+  const openCreateModal = () => {
+    setCreateForm(EMPTY_CREATE_FORM)
+    setShowCreateModal(true)
+  }
+
+  const closeCreateModal = () => {
+    setShowCreateModal(false)
+    setCreateForm(EMPTY_CREATE_FORM)
   }
 
   // 提交创建
   const handleCreateSubmit = async () => {
-    if (!createForm.name || !createForm.schedule || !createForm.prompt) {
-      setMessage('请填写必要字段: 名称、调度规则、提示词')
+    const validationError = validateCronCreateForm(createForm)
+    if (validationError) {
+      setNotice({ text: validationError, tone: 'warning' })
+      toast.warning(validationError)
       return
     }
+    setCreating(true)
     try {
-      const body: Record<string, any> = {
-        userId: 'admin',
-        name: createForm.name,
-        schedule: createForm.schedule,
-        prompt: createForm.prompt,
-        silent: createForm.silent,
-        outputFormat: createForm.outputFormat,
-      }
-      if (createForm.endTime) {
-        body.endTime = Math.floor(new Date(createForm.endTime).getTime() / 1000)
-      }
-
       const data = await fetchJson('/api/cron-engine/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify(buildCronCreatePayload(createForm)),
       })
-      setMessage(data ? data.message : '创建任务失败')
       if (data && data.success) {
-        await loadTasks()
-        setShowCreateModal(false)
-        setCreateForm({ name: '', schedule: '', prompt: '', silent: false, outputFormat: 'text', endTime: '' })
+        toast.success(data.message || '任务创建成功', { description: createForm.name })
+        setNotice({ text: data.message || '任务创建成功', tone: 'success' })
+        await Promise.all([loadTasks(), loadEngineStatus()])
+        closeCreateModal()
+      } else {
+        const msg = data ? data.message : '创建任务失败'
+        setNotice({ text: msg, tone: 'danger' })
+        toast.danger(msg)
       }
     } catch {
-      setMessage('创建任务失败')
+      setNotice({ text: '创建任务失败', tone: 'danger' })
+      toast.danger('创建任务失败')
+    } finally {
+      setCreating(false)
     }
+  }
+
+  // 执行历史
+  const loadHistory = useCallback(async (taskId: string) => {
+    setHistoryLoading(true)
+    try {
+      const data = await fetchJson(`/api/cron-engine/tasks/${taskId}`)
+      if (data && data.success) {
+        setHistoryExecutions(data.data.executions || [])
+      } else {
+        toast.danger(data ? data.message : '获取执行历史失败')
+      }
+    } catch {
+      toast.danger('获取执行历史失败')
+    } finally {
+      setHistoryLoading(false)
+    }
+  }, [])
+
+  const openHistoryModal = (task: CronTask) => {
+    setHistoryTask(task)
+    setHistoryExecutions([])
+    void loadHistory(task.id)
   }
 
   // 刷新按钮（同时刷新任务列表与引擎健康徽章）
   const handleRefresh = async () => {
-    setLoading(true)
+    setRefreshing(true)
     try {
       await Promise.all([loadTasks(), loadEngineStatus()])
+      if (selectedTaskId) await fetchTaskDetail(selectedTaskId)
+      toast.info('已刷新任务列表与引擎状态')
     } finally {
-      setLoading(false)
+      setRefreshing(false)
     }
   }
-
-  // 判断任务类型
-  const getTaskType = (task: CronTask): 'oneTime' | 'cron' | 'interval' => {
-    if (task.scheduleType === 'at') return 'oneTime'
-    if (task.scheduleType === 'every') return 'interval'
-    return 'cron'
-  }
-
-  // 判断是否为单次任务
-  const isOneTimeTask = (task: CronTask) => getTaskType(task) === 'oneTime'
-
-  // 获取任务状态：status 终态优先（系统事实），其次 enabled（用户意志），最后按类型推导
-  const getTaskStatus = (task: CronTask): TaskStatus => {
-    if (task.status === 'completed') return 'completed'
-    if (task.status === 'expired') return 'expired'
-    if (!task.enabled) return 'paused'
-    if (isOneTimeTask(task)) return 'pending'
-    return 'active'
-  }
-
-  // 是否为终态任务（completed/expired）
-  const isTerminalTask = (task: CronTask) => {
-    const status = getTaskStatus(task)
-    return status === 'completed' || status === 'expired'
-  }
-
-  // 获取任务状态文本
-  const getTaskStatusText = (task: CronTask) => {
-    const map: Record<TaskStatus, string> = {
-      completed: '已完成',
-      expired: '已过期',
-      paused: '已暂停',
-      pending: '待执行',
-      active: '活跃',
-    }
-    return map[getTaskStatus(task)]
-  }
-
-  // 获取任务状态样式
-  const getTaskStatusStyle = (task: CronTask) => {
-    const map: Record<TaskStatus, string> = {
-      completed: 'bg-gray-100 text-gray-500',
-      expired: 'bg-gray-100 text-gray-500',
-      paused: 'bg-yellow-100 text-yellow-700',
-      pending: 'bg-blue-100 text-blue-700',
-      active: 'bg-green-100 text-green-700',
-    }
-    return map[getTaskStatus(task)]
-  }
-
-  // 获取任务卡片边框样式（终态置灰规则）
-  const getCardBorderStyle = (task: CronTask) => {
-    const isGray = isTerminalTask(task)
-    if (selectedTaskId === task.id) return 'border-blue-500 bg-blue-50'
-    return isGray ? 'border-gray-200 bg-gray-50 opacity-60' : 'border-gray-200 hover:border-gray-300'
-  }
-
-  // 格式化时间（YYYY-MM-DD HH:mm:ss）
-  const formatTime = (timestamp?: number) => {
-    if (!timestamp) return '-'
-    const d = new Date(timestamp)
-    const p = (n: number) => n.toString().padStart(2, '0')
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
-  }
-
-  // 格式化调度规则
-  const formatSchedule = (task: CronTask) => {
-    if (isOneTimeTask(task)) {
-      if (task.scheduleAt) {
-        return `单次执行: ${formatTime(task.scheduleAt)}`
-      }
-      return `单次: ${task.scheduleRaw}`
-    }
-    switch (task.scheduleType) {
-      case 'cron': return cronToReadableLocal(task.scheduleCron || task.scheduleRaw)
-      case 'every':
-        if (task.scheduleInterval) {
-          const i = task.scheduleInterval
-          if (i >= 86400) return `每 ${i / 86400} 天`
-          if (i >= 3600) return `每 ${i / 3600} 小时`
-          return `每 ${i / 60} 分钟`
-        }
-        return task.scheduleRaw
-      default: return task.scheduleRaw
-    }
-  }
-
-  // 卡片时间行：终态任务显示完成/过期时间，活跃循环/间隔任务显示下次执行
-  const getCardTimeLine = (task: CronTask): string => {
-    const status = getTaskStatus(task)
-    if (status === 'completed') return `完成时间: ${formatTime(task.lastRunAt)}`
-    if (status === 'expired') return `过期时间: ${formatTime(task.lastRunAt)}`
-    if (!isOneTimeTask(task) && task.enabled) return `下次执行: ${formatTime(task.nextRunAt)}`
-    return ''
-  }
-
-  // 格式化耗时
-  const formatDuration = (ms?: number) => {
-    if (!ms) return '-'
-    if (ms < 1000) return `${ms}ms`
-    return `${(ms / 1000).toFixed(1)}s`
-  }
-
-  // 获取状态图标
-  const getStatusIcon = (s: string) => s === 'success' ? '✅' : s === 'failed' ? '❌' : s === 'timeout' ? '⏱️' : '❓'
-
-  // 筛选任务
-  const filteredTasks = tasks.filter(task => {
-    if (activeTab === 'all') return true
-    return getTaskType(task) === activeTab
-  })
 
   // 统计数据
-  const stats = {
-    total: tasks.length,
-    active: tasks.filter(t => getTaskStatus(t) === 'active').length,
-    paused: tasks.filter(t => getTaskStatus(t) === 'paused').length,
-    pending: tasks.filter(t => getTaskStatus(t) === 'pending').length,
-    completed: tasks.filter(t => getTaskStatus(t) === 'completed').length,
-    expired: tasks.filter(t => getTaskStatus(t) === 'expired').length,
-  }
+  const stats = useMemo(() => summarizeCronTasks(tasks), [tasks])
+
+  // 筛选任务
+  const filteredTasks = useMemo(() => filterCronTasks(tasks, activeTab), [tasks, activeTab])
+
+  const tabItems: { value: CronTab; label: string; count: number }[] = [
+    { value: 'all', label: '全部', count: stats.total },
+    { value: 'oneTime', label: '单次任务', count: tasks.filter((t) => getCronTaskType(t) === 'oneTime').length },
+    { value: 'cron', label: '循环任务', count: tasks.filter((t) => getCronTaskType(t) === 'cron').length },
+    { value: 'interval', label: '间隔任务', count: tasks.filter((t) => getCronTaskType(t) === 'interval').length },
+  ]
 
   return (
-    <div className="container mx-auto p-6">
-      {/* 头部 */}
-      <div className="flex justify-between items-center mb-6">
-        <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-bold">⏰ 定时任务管理</h1>
-          {/* 引擎健康徽章 */}
-          <span
-            className={`px-3 py-1 text-sm rounded-full whitespace-nowrap ${engineStatus && engineStatus.running ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}
-          >
-            {engineStatus && engineStatus.running ? `🟢 引擎运行中 | 积压 ${engineStatus.buffered}` : '🔴 引擎离线'}
-          </span>
+    <div className="space-y-5 animate-fade-in">
+      {/* 页头 */}
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <div>
+          <p className="text-xs font-medium uppercase tracking-[0.18em] text-muted">Automation</p>
+          <div className="mt-1 flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">定时任务</h1>
+            <Chip
+              color={engineStatus?.running ? 'success' : 'danger'}
+              size="md"
+              variant="soft"
+            >
+              {engineStatus?.running
+                ? `引擎运行中 · 积压 ${engineStatus.buffered}`
+                : '引擎离线'}
+            </Chip>
+            {engineStatus?.running && (
+              <span className="text-xs text-muted">
+                执行中 {engineStatus.runningCount} · 启用 {engineStatus.enabledTasks}/{engineStatus.totalTasks}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-muted">
+            单次 / 循环 / 间隔任务统一编排，支持 Switch 启停、立即试跑、编辑与执行历史
+          </p>
         </div>
-        <div className="flex gap-2">
-          <button onClick={() => setShowCreateModal(true)} className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600">
-            + 新建任务
-          </button>
-          <button onClick={handleRefresh} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600">
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onPress={handleRefresh} isDisabled={refreshing}>
+            {refreshing ? <Spinner size="sm" color="current" /> : <RefreshCw className="size-4" />}
             刷新
-          </button>
+          </Button>
+          <Button onPress={openCreateModal}>
+            <Plus className="size-4" />
+            新建任务
+          </Button>
         </div>
       </div>
 
-      {message && (
-        <div className="mb-4 p-3 bg-gray-100 rounded flex justify-between items-center">
-          <span>{message}</span>
-          <button onClick={() => setMessage('')} className="text-gray-500 hover:text-gray-700">✕</button>
-        </div>
+      {/* 操作反馈 */}
+      {notice && (
+        <Alert status={notice.tone} className="animate-fade-in">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>{notice.text}</Alert.Title>
+          </Alert.Content>
+          <Button isIconOnly size="sm" variant="ghost" aria-label="关闭提示" onPress={() => setNotice(null)}>
+            <X className="size-4" />
+          </Button>
+        </Alert>
       )}
 
-      {/* 标签页 */}
-      <div className="flex gap-2 mb-4 border-b pb-2">
-        <button
-          onClick={() => setActiveTab('all')}
-          className={`px-4 py-2 rounded-t ${activeTab === 'all' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
-        >
-          全部 ({stats.total})
-        </button>
-        <button
-          onClick={() => setActiveTab('oneTime')}
-          className={`px-4 py-2 rounded-t ${activeTab === 'oneTime' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
-        >
-          单次任务 ({tasks.filter(t => getTaskType(t) === 'oneTime').length})
-        </button>
-        <button
-          onClick={() => setActiveTab('cron')}
-          className={`px-4 py-2 rounded-t ${activeTab === 'cron' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
-        >
-          循环任务 ({tasks.filter(t => getTaskType(t) === 'cron').length})
-        </button>
-        <button
-          onClick={() => setActiveTab('interval')}
-          className={`px-4 py-2 rounded-t ${activeTab === 'interval' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
-        >
-          间隔任务 ({tasks.filter(t => getTaskType(t) === 'interval').length})
-        </button>
+      {/* 统计快照 */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {STAT_ITEMS.map((item) => (
+          <div key={item.key} className="rounded-2xl border border-border/60 bg-surface px-4 py-3 shadow-surface">
+            <p className="text-xs text-muted">{item.label}</p>
+            <p className={cn('mt-1 text-xl font-semibold tracking-tight', item.tone)}>{stats[item.key]}</p>
+          </div>
+        ))}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* 任务列表 */}
-        <div>
-          <h2 className="text-lg font-semibold mb-4">
-            任务列表
-            <span className="text-sm font-normal text-gray-500 ml-2">
-              (活跃: {stats.active} | 已暂停: {stats.paused} | 待执行: {stats.pending} | 已完成: {stats.completed} | 已过期: {stats.expired})
+      {/* 标签页（柔和胶囊） */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-full border border-border/50 bg-default/40 p-1 w-fit max-w-full overflow-x-auto">
+        {tabItems.map((tab) => (
+          <button
+            key={tab.value}
+            type="button"
+            aria-pressed={activeTab === tab.value}
+            onClick={() => setActiveTab(tab.value)}
+            className={cn(
+              'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-4 py-1.5 text-sm font-medium transition-colors',
+              activeTab === tab.value
+                ? 'bg-accent text-accent-foreground shadow-sm'
+                : 'text-muted hover:bg-default hover:text-foreground',
+            )}
+          >
+            {tab.label}
+            <span className={cn('rounded-full px-1.5 text-[11px]', activeTab === tab.value ? 'bg-accent-foreground/20' : 'bg-default')}>
+              {tab.count}
             </span>
-          </h2>
+          </button>
+        ))}
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+        {/* 任务列表 */}
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Activity className="size-4 text-accent" />
+              任务列表
+            </h2>
+            <span className="text-xs text-muted">{filteredTasks.length} 个任务</span>
+          </div>
 
           {loading ? (
-            <div className="p-8 text-center text-gray-500">加载中...</div>
+            <div className="space-y-3">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="space-y-3 rounded-3xl border border-border/60 bg-surface p-4">
+                  <Skeleton className="h-5 w-40 rounded-lg" />
+                  <Skeleton className="h-4 w-56 rounded-lg" />
+                  <Skeleton className="h-4 w-full rounded-lg" />
+                </div>
+              ))}
+            </div>
           ) : filteredTasks.length === 0 ? (
-            <div className="p-8 bg-gray-50 rounded text-center text-gray-500">暂无定时任务</div>
+            <div className="flex flex-col items-center gap-3 rounded-3xl border border-dashed border-border/70 bg-surface/70 px-6 py-14 text-center">
+              <span className="inline-flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent-soft-foreground">
+                <CalendarClock className="size-6" />
+              </span>
+              <div>
+                <p className="text-sm font-medium text-foreground">暂无定时任务</p>
+                <p className="mt-1 text-xs text-muted">创建一个单次、循环或间隔任务，让智能助手准时执行</p>
+              </div>
+              <Button size="sm" onPress={openCreateModal}>
+                <Plus className="size-4" />
+                新建任务
+              </Button>
+            </div>
           ) : (
             <div className="space-y-3">
               {filteredTasks.map((task) => {
-                const isLocked = isTerminalTask(task) // 终态任务（已完成/已过期）锁定暂停/启用
+                const meta = getCronTaskStatusMeta(task)
+                const terminal = isTerminalCronTask(task)
+                const oneTime = isOneTimeCronTask(task)
+                const isSelected = selectedTaskId === task.id
+                const timeLine = getCronCardTimeLine(task)
+
                 return (
                   <div
                     key={task.id}
-                    className={`p-4 border rounded-lg cursor-pointer transition-colors ${getCardBorderStyle(task)}`}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => fetchTaskDetail(task.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        void fetchTaskDetail(task.id)
+                      }
+                    }}
+                    className={cn(
+                      'workbench-card-hover cursor-pointer rounded-3xl border p-4 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus sm:p-5',
+                      isSelected
+                        ? 'border-accent/60 bg-accent-soft/25 shadow-surface'
+                        : 'border-border/60 bg-surface hover:border-accent/35',
+                      terminal && !isSelected && 'opacity-70',
+                    )}
                   >
-                    <div className="flex justify-between items-start">
-                      <div className="flex-1 min-w-0">
-                        <div className="font-medium truncate">{task.name}</div>
-                        <div className="text-sm text-gray-500 mt-1">⏰ {formatSchedule(task)}</div>
-                        {getCardTimeLine(task) && (
-                          <div className="text-xs text-gray-400 mt-1">{getCardTimeLine(task)}</div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="truncate text-sm font-semibold text-foreground">{task.name}</h3>
+                          <Chip color={CHIP_COLOR[meta.tone]} size="sm" variant="soft">{meta.label}</Chip>
+                          <Chip color="default" size="sm" variant="soft">{getCronTaskTypeLabel(getCronTaskType(task))}</Chip>
+                        </div>
+
+                        <p className="mt-2 flex items-center gap-1.5 text-xs text-muted">
+                          <CalendarClock className="size-3.5 shrink-0" />
+                          {formatCronSchedule(task)}
+                        </p>
+                        {timeLine && (
+                          <p className="mt-1 flex items-center gap-1.5 text-xs text-muted">
+                            <Clock3 className="size-3.5 shrink-0" />
+                            {timeLine}
+                          </p>
                         )}
-                        <div className="text-sm text-gray-500 truncate">📝 {task.prompt.slice(0, 50)}{task.prompt.length > 50 ? '...' : ''}</div>
+                        <p className="mt-2 flex items-start gap-1.5 text-xs leading-5 text-muted">
+                          <MessageSquare className="mt-0.5 size-3.5 shrink-0" />
+                          <span className="line-clamp-2">
+                            {task.prompt.slice(0, 70)}{task.prompt.length > 70 ? '...' : ''}
+                          </span>
+                        </p>
                       </div>
-                      <div className="flex items-center gap-2 ml-2 flex-shrink-0">
-                        <span className={`px-2 py-1 text-xs rounded whitespace-nowrap ${getTaskStatusStyle(task)}`}>
-                          {getTaskStatusText(task)}
-                        </span>
-                        {!isOneTimeTask(task) && (
-                          <span className="text-sm text-gray-500">{task.runCount}次</span>
+
+                      <div className="flex shrink-0 flex-col items-end gap-1.5 text-right">
+                        {!oneTime && (
+                          <span className="text-xs text-muted">已执行 {task.runCount} 次</span>
+                        )}
+                        {task.lastRunStatus && (
+                          <span className={cn(
+                            'text-[11px] font-medium',
+                            task.lastRunStatus === 'success' ? 'text-success' : task.lastRunStatus === 'failed' ? 'text-danger' : 'text-muted',
+                          )}>
+                            最近：{task.lastRunStatus === 'success' ? '成功' : task.lastRunStatus === 'failed' ? '失败' : task.lastRunStatus}
+                          </span>
                         )}
                       </div>
                     </div>
-                    <div className="flex gap-2 mt-3" onClick={(e) => e.stopPropagation()}>
-                      {/* 编辑按钮 */}
-                      <button onClick={() => openEditModal(task)} className="px-3 py-1 text-xs bg-purple-100 text-purple-800 rounded hover:bg-purple-200">编辑</button>
-                      {/* 开关按钮 */}
-                      {isLocked ? (
-                        <button disabled className="px-3 py-1 text-xs bg-gray-200 text-gray-400 rounded cursor-not-allowed">已锁定</button>
-                      ) : task.enabled ? (
-                        <button onClick={() => handleToggle(task.id)} className="px-3 py-1 text-xs bg-yellow-100 text-yellow-800 rounded hover:bg-yellow-200">暂停</button>
-                      ) : (
-                        <button onClick={() => handleToggle(task.id)} className="px-3 py-1 text-xs bg-green-100 text-green-800 rounded hover:bg-green-200">启用</button>
-                      )}
-                      {/* 立即执行 */}
-                      <button onClick={() => handleRun(task.id)} className="px-3 py-1 text-xs bg-blue-100 text-blue-800 rounded hover:bg-blue-200">立即执行</button>
-                      {/* 删除 */}
-                      <button onClick={() => handleDelete(task.id, task.name)} className="px-3 py-1 text-xs bg-red-100 text-red-800 rounded hover:bg-red-200">删除</button>
+
+                    <div
+                      className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/50 pt-3"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      {/* Switch 启停 */}
+                      <Switch
+                        size="sm"
+                        isSelected={task.enabled}
+                        isDisabled={terminal || togglingTaskId === task.id}
+                        onChange={() => { void handleToggle(task) }}
+                        aria-label={`切换「${task.name}」启停状态`}
+                      >
+                        <Switch.Content>
+                          <Switch.Control>
+                            <Switch.Thumb />
+                          </Switch.Control>
+                          <span className="text-xs font-medium text-muted">
+                            {terminal ? '已锁定' : task.enabled ? '已启用' : '已暂停'}
+                          </span>
+                        </Switch.Content>
+                      </Switch>
+
+                      <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                        <Button size="sm" variant="tertiary" onPress={() => openEditModal(task)}>
+                          <Pencil className="size-3.5" />编辑
+                        </Button>
+                        <Button size="sm" variant="tertiary" onPress={() => openHistoryModal(task)}>
+                          <History className="size-3.5" />执行历史
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onPress={() => { void handleRun(task) }}
+                          isDisabled={runningTaskId === task.id}
+                        >
+                          {runningTaskId === task.id ? <Spinner size="sm" color="current" /> : <Zap className="size-3.5" />}
+                          立即试跑
+                        </Button>
+                        <Button size="sm" variant="danger-soft" onPress={() => { void handleDelete(task) }}>
+                          <Trash2 className="size-3.5" />删除
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 )
               })}
             </div>
           )}
-        </div>
+        </section>
 
         {/* 任务详情 */}
-        <div>
-          <h2 className="text-lg font-semibold mb-4">任务详情</h2>
+        <section className="space-y-3 xl:sticky xl:top-28 xl:self-start">
+          <div className="flex items-center justify-between">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Timer className="size-4 text-accent" />
+              任务详情
+            </h2>
+            {detailLoading && <LoaderCircle className="size-4 animate-spin text-muted" />}
+          </div>
+
           {selectedTask ? (
-            <div className="space-y-4">
-              <div className="p-4 bg-gray-50 rounded-lg">
-                <h3 className="font-medium mb-3">📋 基本信息</h3>
-                <div className="grid grid-cols-2 gap-2 text-sm">
-                  <div className="text-gray-500">任务名称</div><div>{selectedTask.name}</div>
-                  <div className="text-gray-500">任务 ID</div><div className="font-mono text-xs">{selectedTask.id}</div>
-                  <div className="text-gray-500">用户 ID</div><div>{selectedTask.userId}</div>
-                  <div className="text-gray-500">任务类型</div><div>{isOneTimeTask(selectedTask) ? '单次执行' : selectedTask.scheduleType === 'every' ? '间隔执行' : '循环执行'}</div>
-                  <div className="text-gray-500">调度规则</div><div>{formatSchedule(selectedTask)}</div>
-                  <div className="text-gray-500">静默模式</div><div>{selectedTask.silent ? '是' : '否'}</div>
-                  <div className="text-gray-500">状态</div>
-                  <div><span className={`px-2 py-1 text-xs rounded ${getTaskStatusStyle(selectedTask)}`}>{getTaskStatusText(selectedTask)}</span></div>
-                  <div className="text-gray-500">创建时间</div><div>{formatTime(selectedTask.createdAt)}</div>
-                  {isTerminalTask(selectedTask) ? (
+            <div className="space-y-4 rounded-[1.75rem] border border-border/60 bg-surface p-5 shadow-surface">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="truncate text-base font-semibold text-foreground">{selectedTask.name}</h3>
+                  <p className="mt-1 text-xs text-muted">{getCronTaskTypeLabel(getCronTaskType(selectedTask))} · {formatCronSchedule(selectedTask)}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Chip color={CHIP_COLOR[getCronTaskStatusMeta(selectedTask).tone]} size="sm" variant="soft">
+                    {getCronTaskStatusMeta(selectedTask).label}
+                  </Chip>
+                  <Button size="sm" variant="tertiary" isIconOnly aria-label="打开执行历史" onPress={() => openHistoryModal(selectedTask)}>
+                    <History className="size-4" />
+                  </Button>
+                </div>
+              </div>
+
+              {/* 基本信息 */}
+              <div className="soft-panel rounded-2xl p-4">
+                <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted">基本信息</h4>
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+                  <dt className="text-muted">任务 ID</dt>
+                  <dd className="break-all font-mono text-xs text-foreground">{selectedTask.id}</dd>
+                  <dt className="text-muted">用户 ID</dt>
+                  <dd className="text-foreground">{selectedTask.userId}</dd>
+                  <dt className="text-muted">调度规则</dt>
+                  <dd className="text-foreground">{formatCronSchedule(selectedTask)}</dd>
+                  <dt className="text-muted">静默模式</dt>
+                  <dd className="text-foreground">{selectedTask.silent ? '是' : '否'}</dd>
+                  <dt className="text-muted">创建时间</dt>
+                  <dd className="text-foreground">{formatTaskTime(selectedTask.createdAt)}</dd>
+                  {isTerminalCronTask(selectedTask) ? (
                     <>
-                      <div className="text-gray-500">{getTaskStatus(selectedTask) === 'completed' ? '完成时间' : '过期时间'}</div>
-                      <div>{formatTime(selectedTask.lastRunAt)}</div>
+                      <dt className="text-muted">
+                        {getCronTaskStatusMeta(selectedTask).label === '已完成' ? '完成时间' : '过期时间'}
+                      </dt>
+                      <dd className="text-foreground">{formatTaskTime(selectedTask.lastRunAt)}</dd>
                     </>
                   ) : (
                     <>
-                      <div className="text-gray-500">下次执行</div><div>{formatTime(selectedTask.nextRunAt)}</div>
+                      <dt className="text-muted">下次执行</dt>
+                      <dd className="text-foreground">{formatTaskTime(selectedTask.nextRunAt)}</dd>
                     </>
                   )}
-                  <div className="text-gray-500">上次执行</div><div>{formatTime(selectedTask.lastRunAt)}</div>
-                  <div className="text-gray-500">执行次数</div><div>{selectedTask.runCount} 次</div>
+                  <dt className="text-muted">上次执行</dt>
+                  <dd className="text-foreground">{formatTaskTime(selectedTask.lastRunAt)}</dd>
+                  <dt className="text-muted">执行次数</dt>
+                  <dd className="text-foreground">{selectedTask.runCount} 次</dd>
+                </dl>
+              </div>
+
+              {/* 提示词 */}
+              <div className="soft-panel rounded-2xl p-4">
+                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">提示词</h4>
+                <p className="whitespace-pre-wrap text-sm leading-6 text-foreground">{selectedTask.prompt}</p>
+              </div>
+
+              {/* 执行日志 */}
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    执行日志（{executions.length} 条）
+                  </h4>
+                  <Button size="sm" variant="tertiary" onPress={() => openHistoryModal(selectedTask)}>
+                    <History className="size-3.5" />全部历史
+                  </Button>
                 </div>
-              </div>
-              <div className="p-4 bg-gray-50 rounded-lg">
-                <h3 className="font-medium mb-3">📝 提示词</h3>
-                <div className="text-sm whitespace-pre-wrap">{selectedTask.prompt}</div>
-              </div>
-              <div className="p-4 bg-gray-50 rounded-lg">
-                <h3 className="font-medium mb-3">📊 执行日志 ({executions.length} 条)</h3>
                 {executions.length === 0 ? (
-                  <div className="text-sm text-gray-500 text-center py-4">暂无执行记录</div>
+                  <p className="rounded-2xl border border-dashed border-border/70 px-4 py-6 text-center text-xs text-muted">
+                    暂无执行记录
+                  </p>
                 ) : (
-                  <div className="space-y-3 max-h-96 overflow-y-auto">
+                  <div className="max-h-80 space-y-2.5 overflow-y-auto pr-1">
                     {executions.map((exec) => (
-                      <div key={exec.id} className="p-3 bg-white rounded border">
-                        <div className="flex justify-between items-start">
-                          <div className="flex items-center gap-2">
-                            <span>{getStatusIcon(exec.status)}</span>
-                            <span className="text-sm font-medium">{exec.status === 'success' ? '成功' : exec.status === 'failed' ? '失败' : exec.status}</span>
-                          </div>
-                          <div className="text-xs text-gray-500">{formatTime(exec.scheduled_at)}</div>
-                        </div>
-                        <div className="mt-2 text-sm text-gray-600">耗时: {formatDuration(exec.duration)} | 尝试: {exec.attempts}次</div>
-                        {exec.result && <div className="mt-2 p-2 bg-green-50 rounded text-sm"><div className="text-xs text-gray-500 mb-1">执行结果:</div><div className="whitespace-pre-wrap">{exec.result}</div></div>}
-                        {exec.error && <div className="mt-2 p-2 bg-red-50 rounded text-sm text-red-600">{exec.error}</div>}
-                      </div>
+                      <ExecutionCard key={exec.id} execution={exec} />
                     ))}
                   </div>
                 )}
               </div>
             </div>
           ) : (
-            <div className="p-4 bg-gray-50 rounded text-center text-gray-500">点击左侧任务查看详情</div>
+            <div className="flex flex-col items-center gap-2 rounded-[1.75rem] border border-dashed border-border/70 bg-surface/70 px-6 py-14 text-center">
+              <span className="inline-flex size-11 items-center justify-center rounded-2xl bg-default/60 text-muted">
+                <Timer className="size-5" />
+              </span>
+              <p className="text-sm font-medium text-foreground">点击左侧任务查看详情</p>
+              <p className="text-xs text-muted">可查看调度规则、提示词与最近 20 条执行记录</p>
+            </div>
           )}
-        </div>
+        </section>
       </div>
 
-      {/* 编辑模态框 */}
-      {editingTask && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md">
-            <h3 className="text-lg font-semibold mb-4">编辑定时任务</h3>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">任务名称</label>
-                <input type="text" value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} className="w-full px-3 py-2 border rounded-lg" />
+      {/* ============ 新建任务弹窗 ============ */}
+      <Modal.Backdrop
+        isOpen={showCreateModal}
+        onOpenChange={(open) => { if (!open) closeCreateModal() }}
+      >
+        <Modal.Container>
+          <Modal.Dialog className="sm:max-w-lg">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Icon className="bg-accent-soft text-accent-soft-foreground">
+                <Plus className="size-5" />
+              </Modal.Icon>
+              <Modal.Heading>新建定时任务</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body className="space-y-4">
+              <div className="space-y-1.5">
+                <label htmlFor="cron-create-name" className="text-sm font-medium text-foreground">任务名称 *</label>
+                <Input
+                  id="cron-create-name"
+                  value={createForm.name}
+                  onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
+                  placeholder="例如：每日早报"
+                  className="w-full"
+                />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">调度规则</label>
-                <input type="text" value={editForm.schedule} onChange={(e) => setEditForm({ ...editForm, schedule: e.target.value })} placeholder="0 9 * * * / every 5m / at 15:30" className="w-full px-3 py-2 border rounded-lg" />
+              <div className="space-y-1.5">
+                <label htmlFor="cron-create-schedule" className="text-sm font-medium text-foreground">调度规则 *</label>
+                <Input
+                  id="cron-create-schedule"
+                  value={createForm.schedule}
+                  onChange={(e) => setCreateForm({ ...createForm, schedule: e.target.value })}
+                  placeholder="0 9 * * * / every 5m / at 15:30"
+                  className="w-full font-mono"
+                />
+                <p className="text-xs text-muted">支持：at（单次）、every（间隔）、cron（表达式）</p>
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">提示词</label>
-                <textarea value={editForm.prompt} onChange={(e) => setEditForm({ ...editForm, prompt: e.target.value })} rows={3} className="w-full px-3 py-2 border rounded-lg" />
+              <div className="space-y-1.5">
+                <label htmlFor="cron-create-prompt" className="text-sm font-medium text-foreground">提示词 *</label>
+                <TextArea
+                  id="cron-create-prompt"
+                  value={createForm.prompt}
+                  onChange={(e) => setCreateForm({ ...createForm, prompt: e.target.value })}
+                  rows={3}
+                  placeholder="到点后发送给智能助手的内容"
+                  className="w-full"
+                />
               </div>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2"><input type="checkbox" checked={editForm.silent} onChange={(e) => setEditForm({ ...editForm, silent: e.target.checked })} /><span className="text-sm">静默模式</span></label>
+              <div className="space-y-1.5">
+                <label htmlFor="cron-create-endtime" className="text-sm font-medium text-foreground">截止时间（间隔任务选填）</label>
+                <Input
+                  id="cron-create-endtime"
+                  type="datetime-local"
+                  value={createForm.endTime}
+                  onChange={(e) => setCreateForm({ ...createForm, endTime: e.target.value })}
+                  className="w-full"
+                />
               </div>
-            </div>
-            <div className="flex justify-end gap-3 mt-6">
-              <button onClick={() => setEditingTask(null)} className="px-4 py-2 text-gray-700 bg-gray-100 rounded hover:bg-gray-200">取消</button>
-              <button onClick={handleEditSubmit} className="px-4 py-2 text-white bg-blue-500 rounded hover:bg-blue-600">保存</button>
-            </div>
-          </div>
-        </div>
-      )}
+              <Switch
+                isSelected={createForm.silent}
+                onChange={(isSelected) => setCreateForm({ ...createForm, silent: isSelected })}
+              >
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                  <div>
+                    <span className="text-sm font-medium text-foreground">静默模式</span>
+                    <p className="text-xs text-muted">只发送状态提示，不发送 AI 回复内容</p>
+                  </div>
+                </Switch.Content>
+              </Switch>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onPress={closeCreateModal}>取消</Button>
+              <Button onPress={() => { void handleCreateSubmit() }} isDisabled={creating}>
+                {creating ? <Spinner size="sm" color="current" /> : <Plus className="size-4" />}
+                创建任务
+              </Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
 
-      {/* 创建模态框 */}
-      {showCreateModal && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md">
-            <h3 className="text-lg font-semibold mb-4">新建定时任务</h3>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">任务名称 *</label>
-                <input type="text" value={createForm.name} onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })} className="w-full px-3 py-2 border rounded-lg" />
+      {/* ============ 编辑任务弹窗 ============ */}
+      <Modal.Backdrop
+        isOpen={editingTask !== null}
+        onOpenChange={(open) => { if (!open) setEditingTask(null) }}
+      >
+        <Modal.Container>
+          <Modal.Dialog className="sm:max-w-lg">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Icon className="bg-accent-soft text-accent-soft-foreground">
+                <Pencil className="size-5" />
+              </Modal.Icon>
+              <Modal.Heading>编辑定时任务</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body className="space-y-4">
+              <div className="space-y-1.5">
+                <label htmlFor="cron-edit-name" className="text-sm font-medium text-foreground">任务名称</label>
+                <Input
+                  id="cron-edit-name"
+                  value={editForm.name}
+                  onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                  className="w-full"
+                />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">调度规则 *</label>
-                <input type="text" value={createForm.schedule} onChange={(e) => setCreateForm({ ...createForm, schedule: e.target.value })} placeholder="0 9 * * * / every 5m / at 15:30" className="w-full px-3 py-2 border rounded-lg" />
-                <p className="text-xs text-gray-400 mt-1">支持: at（单次）、every（间隔）、cron（表达式）</p>
+              <div className="space-y-1.5">
+                <label htmlFor="cron-edit-schedule" className="text-sm font-medium text-foreground">调度规则</label>
+                <Input
+                  id="cron-edit-schedule"
+                  value={editForm.schedule}
+                  onChange={(e) => setEditForm({ ...editForm, schedule: e.target.value })}
+                  placeholder="0 9 * * * / every 5m / at 15:30"
+                  className="w-full font-mono"
+                />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">提示词 *</label>
-                <textarea value={createForm.prompt} onChange={(e) => setCreateForm({ ...createForm, prompt: e.target.value })} rows={3} className="w-full px-3 py-2 border rounded-lg" />
+              <div className="space-y-1.5">
+                <label htmlFor="cron-edit-prompt" className="text-sm font-medium text-foreground">提示词</label>
+                <TextArea
+                  id="cron-edit-prompt"
+                  value={editForm.prompt}
+                  onChange={(e) => setEditForm({ ...editForm, prompt: e.target.value })}
+                  rows={3}
+                  className="w-full"
+                />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">截止时间（间隔任务选填）</label>
-                <input type="datetime-local" value={createForm.endTime} onChange={(e) => setCreateForm({ ...createForm, endTime: e.target.value })} className="w-full px-3 py-2 border rounded-lg" />
-              </div>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2"><input type="checkbox" checked={createForm.silent} onChange={(e) => setCreateForm({ ...createForm, silent: e.target.checked })} /><span className="text-sm">静默模式</span></label>
-              </div>
-            </div>
-            <div className="flex justify-end gap-3 mt-6">
-              <button onClick={() => { setShowCreateModal(false); setCreateForm({ name: '', schedule: '', prompt: '', silent: false, outputFormat: 'text', endTime: '' }) }} className="px-4 py-2 text-gray-700 bg-gray-100 rounded hover:bg-gray-200">取消</button>
-              <button onClick={handleCreateSubmit} className="px-4 py-2 text-white bg-green-500 rounded hover:bg-green-600">创建</button>
-            </div>
-          </div>
-        </div>
-      )}
+              <Switch
+                isSelected={editForm.silent}
+                onChange={(isSelected) => setEditForm({ ...editForm, silent: isSelected })}
+              >
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                  <span className="text-sm font-medium text-foreground">静默模式</span>
+                </Switch.Content>
+              </Switch>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onPress={() => setEditingTask(null)}>取消</Button>
+              <Button onPress={() => { void handleEditSubmit() }} isDisabled={savingEdit}>
+                {savingEdit ? <Spinner size="sm" color="current" /> : <Pencil className="size-4" />}
+                保存修改
+              </Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+
+      {/* ============ 执行历史弹窗 ============ */}
+      <Modal.Backdrop
+        isOpen={historyTask !== null}
+        onOpenChange={(open) => { if (!open) setHistoryTask(null) }}
+      >
+        <Modal.Container>
+          <Modal.Dialog className="sm:max-w-2xl">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Icon className="bg-accent-soft text-accent-soft-foreground">
+                <History className="size-5" />
+              </Modal.Icon>
+              <Modal.Heading>执行历史{historyTask ? ` · ${historyTask.name}` : ''}</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body>
+              {historyTask && (
+                <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+                  <Chip color={CHIP_COLOR[getCronTaskStatusMeta(historyTask).tone]} size="sm" variant="soft">
+                    {getCronTaskStatusMeta(historyTask).label}
+                  </Chip>
+                  <span className="inline-flex items-center gap-1">
+                    <CalendarClock className="size-3.5" />{formatCronSchedule(historyTask)}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="tertiary"
+                    onPress={() => { void loadHistory(historyTask.id) }}
+                    isDisabled={historyLoading}
+                  >
+                    {historyLoading ? <Spinner size="sm" color="current" /> : <RefreshCw className="size-3.5" />}
+                    刷新历史
+                  </Button>
+                </div>
+              )}
+
+              {historyLoading && historyExecutions.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
+                  <Spinner size="sm" color="accent" /> 正在加载执行历史...
+                </div>
+              ) : historyExecutions.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border/70 px-4 py-10 text-center">
+                  <Clock3 className="size-5 text-muted" />
+                  <p className="text-sm text-muted">暂无执行记录</p>
+                </div>
+              ) : (
+                <div className="max-h-[56vh] space-y-2.5 overflow-y-auto pr-1">
+                  {historyExecutions.map((exec) => (
+                    <ExecutionCard key={exec.id} execution={exec} />
+                  ))}
+                </div>
+              )}
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onPress={() => setHistoryTask(null)}>关闭</Button>
+              {historyTask && (
+                <Button onPress={() => { void handleRun(historyTask) }} isDisabled={runningTaskId === historyTask.id}>
+                  {runningTaskId === historyTask.id ? <Spinner size="sm" color="current" /> : <Zap className="size-4" />}
+                  立即试跑
+                </Button>
+              )}
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
     </div>
   )
 }

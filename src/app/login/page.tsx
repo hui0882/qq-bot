@@ -2,13 +2,14 @@
 'use client'
 
 import { Suspense, useState } from 'react'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { useSearchParams } from 'next/navigation'
+import { Alert, Button, Card, Input, Spinner } from '@heroui/react'
+import { Bot, Lock, ShieldCheck, Sparkles } from 'lucide-react'
 
 function LoginForm() {
   const [token, setToken] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const router = useRouter()
   const searchParams = useSearchParams()
   const from = searchParams.get('from') || '/dashboard'
 
@@ -38,63 +39,77 @@ function LoginForm() {
   }
 
   return (
-    <div className="w-full max-w-sm animate-fade-in">
-      {/* Logo */}
-      <div className="text-center mb-8">
-        <div className="inline-flex h-20 w-20 items-center justify-center rounded-2xl bg-primary/10 mb-4 animate-scale-in">
-          <span className="text-4xl">🤖</span>
-        </div>
-        <h1 className="text-2xl font-bold tracking-tight">NapCat Platform</h1>
-        <p className="text-sm text-muted-foreground mt-2">输入 Token 以访问管理平台</p>
-      </div>
-
-      {/* Form */}
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div className="space-y-2">
-          <input
-            type="password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="输入 Token..."
-            className="flex h-12 w-full rounded-xl border border-input bg-card px-4 py-3 text-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 transition-all"
-            autoFocus
-            required
-          />
-        </div>
-
-        {error && (
-          <div className="rounded-lg bg-destructive/10 border border-destructive/20 px-4 py-3 animate-scale-in">
-            <p className="text-sm text-destructive font-medium">{error}</p>
+    <div className="w-full max-w-md animate-fade-in">
+      <Card className="hero-gradient border-0 p-0">
+        <Card.Content className="gap-0 p-6 sm:p-8">
+          <div className="mb-7 flex flex-col items-center text-center">
+            <div className="icon-gradient mb-4 inline-flex size-16 items-center justify-center rounded-3xl animate-scale-in">
+              <Bot className="size-8" />
+            </div>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">NapCat 管理平台</h1>
+            <p className="mt-2 text-sm text-muted">QQ 官方机器人 · 个人智能助手工作台</p>
           </div>
-        )}
 
-        <button
-          type="submit"
-          disabled={loading}
-          className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground ring-offset-background transition-all hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:opacity-50 shadow-lg shadow-primary/25"
-        >
-          {loading ? (
-            <>
-              <div className="h-4 w-4 rounded-full border-2 border-primary-foreground/30 border-t-primary-foreground animate-spin" />
-              验证中...
-            </>
-          ) : (
-            '登录'
-          )}
-        </button>
-      </form>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-2">
+              <label htmlFor="login-token" className="text-sm font-medium text-foreground">
+                访问 Token
+              </label>
+              <div className="relative">
+                <Lock className="pointer-events-none absolute left-3.5 top-1/2 z-10 size-4 -translate-y-1/2 text-muted" />
+                <Input
+                  id="login-token"
+                  aria-label="访问 Token"
+                  type="password"
+                  fullWidth
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder="输入 Token..."
+                  autoFocus
+                  required
+                  className="pl-10"
+                />
+              </div>
+            </div>
 
-      <p className="text-center text-xs text-muted-foreground mt-6">
-        NapCat QQ 管理平台 v1.0
-      </p>
+            {error && (
+              <Alert status="danger" className="animate-scale-in">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>{error}</Alert.Title>
+                </Alert.Content>
+              </Alert>
+            )}
+
+            <Button type="submit" isDisabled={loading} fullWidth size="lg" className="mt-1">
+              {loading ? (
+                <>
+                  <Spinner size="sm" color="current" />
+                  验证中...
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="size-4" />
+                  登录控制台
+                </>
+              )}
+            </Button>
+          </form>
+
+          <p className="mt-6 flex items-center justify-center gap-1.5 text-xs text-muted">
+            <Sparkles className="size-3.5" />
+            NapCat Platform · HeroUI v3
+          </p>
+        </Card.Content>
+      </Card>
     </div>
   )
 }
 
 export default function LoginPage() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-4">
-      <Suspense fallback={<div className="text-muted-foreground animate-pulse-soft">加载中...</div>}>
+    <div className="flex min-h-screen items-center justify-center p-4">
+      <Suspense fallback={<Spinner size="lg" color="accent" />}>
         <LoginForm />
       </Suspense>
     </div>
