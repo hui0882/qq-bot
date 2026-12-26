@@ -1,7 +1,43 @@
 // src/app/(authenticated)/settings/page.tsx
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Chip,
+  Input,
+  Spinner,
+  Switch,
+  TextArea,
+  toast,
+} from '@heroui/react'
+import {
+  Cable,
+  Eye,
+  EyeOff,
+  History,
+  KeyRound,
+  Logs,
+  MessageSquare,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Volume2,
+  type LucideIcon,
+} from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { PageLoading } from '@/components/loading'
+import {
+  buildConfigSavePayload,
+  isMaskedSecretPlaceholder,
+  shouldShowMaskedHint,
+} from '@/lib/ui/config'
 
 interface Config {
   channel?: { active: 'qqbot' | 'napcat'; switcherEnabled: boolean }
@@ -53,27 +89,182 @@ interface ChannelState {
   napcatStatus: string
 }
 
-function MaskedInput({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
-  const [revealed, setRevealed] = useState(false)
-  const masked = value ? '•'.repeat(Math.min(value.length, 20)) : ''
+interface Notice {
+  text: string
+  tone: 'success' | 'warning' | 'danger' | 'accent'
+}
+
+const EMPTY_AI = {
+  enabled: false,
+  baseUrl: '',
+  apiKey: '',
+  model: '',
+  maxTokens: 2048,
+  temperature: 0.7,
+  maxContextRounds: 10,
+  defaultReplyType: 'text' as 'text' | 'voice',
+  debugContext: false,
+  fileReplyEnabled: false,
+  systemPrompt: '',
+}
+
+const EMPTY_COMMANDS = {
+  enabled: true,
+  prefix: '/',
+  allowUserOverride: false,
+  definitions: [] as NonNullable<Config['commands']>['definitions'],
+}
+
+const TEST_ALERT_STATUS: Record<TestResult['status'], 'success' | 'warning' | 'danger' | 'accent'> = {
+  idle: 'accent',
+  testing: 'accent',
+  success: 'success',
+  partial: 'warning',
+  error: 'danger',
+}
+
+function SectionCard({
+  icon: Icon,
+  title,
+  description,
+  tone,
+  children,
+}: {
+  icon: LucideIcon
+  title: string
+  description?: string
+  tone: string
+  children: React.ReactNode
+}) {
   return (
-    <div className="flex gap-2">
-      <input
-        type={revealed ? 'text' : 'password'}
-        value={revealed ? value : masked}
-        onChange={(e) => onChange(e.target.value)}
-        readOnly={revealed ? false : true}
-        onClick={() => { if (!revealed) setRevealed(true) }}
-        placeholder={placeholder}
-        className="flex h-10 flex-1 rounded-md border border-input bg-background px-3 py-2 text-sm cursor-pointer"
-      />
-      <button
-        type="button"
-        onClick={() => setRevealed(!revealed)}
-        className="inline-flex items-center justify-center rounded-md border bg-background px-3 py-2 text-sm font-medium hover:bg-accent shrink-0"
-      >
-        {revealed ? '隐藏' : '查看'}
-      </button>
+    <section className="rounded-[1.75rem] border border-border/60 bg-surface p-5 shadow-surface sm:p-6">
+      <div className="mb-5 flex items-start gap-3">
+        <span className={cn('inline-flex size-10 shrink-0 items-center justify-center rounded-2xl', tone)}>
+          <Icon className="size-5" />
+        </span>
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold tracking-tight text-foreground">{title}</h2>
+          {description && <p className="mt-0.5 text-xs leading-5 text-muted">{description}</p>}
+        </div>
+      </div>
+      <div className="space-y-4">{children}</div>
+    </section>
+  )
+}
+
+function Field({
+  label,
+  htmlFor,
+  hint,
+  children,
+}: {
+  label: React.ReactNode
+  htmlFor?: string
+  hint?: React.ReactNode
+  children: React.ReactNode
+}) {
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={htmlFor} className="block text-sm font-medium text-foreground">{label}</label>
+      {children}
+      {hint && <p className="text-xs leading-5 text-muted">{hint}</p>}
+    </div>
+  )
+}
+
+function SecretInput({
+  id,
+  value,
+  onChange,
+  placeholder,
+  maskedHint = true,
+  hint,
+}: {
+  id: string
+  value: string
+  onChange: (v: string) => void
+  placeholder?: string
+  maskedHint?: boolean
+  hint?: React.ReactNode
+}) {
+  const [revealed, setRevealed] = useState(false)
+  const isMasked = shouldShowMaskedHint(value)
+
+  return (
+    <div className="space-y-1.5">
+      <div className="relative">
+        <Input
+          id={id}
+          type={revealed ? 'text' : 'password'}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          autoComplete="off"
+          className="w-full pr-11 font-mono"
+        />
+        <button
+          type="button"
+          aria-label={revealed ? '隐藏密钥' : '显示密钥'}
+          title={revealed ? '隐藏' : '显示'}
+          onClick={() => setRevealed((v) => !v)}
+          className="absolute right-2.5 top-1/2 z-10 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded-full text-muted transition-colors hover:bg-default hover:text-foreground"
+        >
+          {revealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+        </button>
+      </div>
+
+      {maskedHint && (
+        <p className="flex items-start gap-1.5 text-xs leading-5 text-muted">
+          <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success" />
+          <span>
+            {isMasked
+              ? '已脱敏显示：保持当前掩码或留空保存，均不会覆盖服务端真实密钥；如需更换请直接输入新密钥。'
+              : '密钥默认以密文显示，点击右侧眼睛可临时查看；如需更换请直接输入新值。'}
+          </span>
+        </p>
+      )}
+      {hint}
+    </div>
+  )
+}
+
+function OptionPills<T extends string>({
+  value,
+  options,
+  onChange,
+  disabled = false,
+}: {
+  value: T
+  options: { value: T; label: string; description?: string; disabled?: boolean }[]
+  onChange: (value: T) => void
+  disabled?: boolean
+}) {
+  return (
+    <div className={cn('flex flex-wrap gap-2', disabled && 'pointer-events-none opacity-45')}>
+      {options.map((option) => {
+        const isActive = value === option.value
+        const isDisabled = disabled || option.disabled
+        return (
+          <button
+            key={option.value}
+            type="button"
+            disabled={isDisabled}
+            aria-pressed={isActive}
+            title={option.disabled ? '需要接入大语言模型后可用' : undefined}
+            onClick={() => onChange(option.value)}
+            className={cn(
+              'rounded-2xl border px-4 py-2.5 text-left transition-colors',
+              isActive
+                ? 'border-accent bg-accent-soft text-accent-soft-foreground'
+                : 'border-border/70 bg-surface text-foreground hover:border-accent/40 hover:bg-default/40',
+              isDisabled && 'cursor-not-allowed opacity-50',
+            )}
+          >
+            <span className="block text-sm font-medium">{option.label}</span>
+            {option.description && <span className="mt-0.5 block text-xs text-muted">{option.description}</span>}
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -82,33 +273,51 @@ export default function SettingsPage() {
   const [config, setConfig] = useState<Config | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [message, setMessage] = useState('')
+  const [notice, setNotice] = useState<Notice | null>(null)
   const [testResult, setTestResult] = useState<TestResult>({ status: 'idle', message: '' })
   const [channelState, setChannelState] = useState<ChannelState | null>(null)
   const [switching, setSwitching] = useState(false)
 
-  useEffect(() => {
-    fetch('/api/config')
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.data) setConfig(data.data)
-        setLoading(false)
-      })
-    fetch('/api/channel')
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.success) setChannelState(data.data)
-      })
-      .catch(() => { /* ignore */ })
+  const loadChannel = useCallback(async () => {
+    try {
+      const res = await fetch('/api/channel')
+      const data = await res.json()
+      if (data.success) setChannelState(data.data as ChannelState)
+    } catch { /* ignore */ }
   }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const res = await fetch('/api/config')
+        const data = await res.json()
+        if (!cancelled && data.data) setConfig(data.data as Config)
+      } catch {
+        if (!cancelled) setNotice({ text: '加载配置失败，请刷新重试', tone: 'danger' })
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+    void loadChannel()
+    return () => { cancelled = true }
+  }, [loadChannel])
+
+  const updateAi = (patch: Partial<NonNullable<Config['ai']>>) => {
+    setConfig((prev) => (prev ? { ...prev, ai: { ...EMPTY_AI, ...(prev.ai ?? {}), ...patch } } : prev))
+  }
+
+  const updateCommands = (patch: Partial<NonNullable<Config['commands']>>) => {
+    setConfig((prev) => (prev ? { ...prev, commands: { ...EMPTY_COMMANDS, ...(prev.commands ?? {}), ...patch } } : prev))
+  }
 
   const handleSwitchChannel = async (channel: 'qqbot' | 'napcat') => {
     if (!config) return
     if (channel === 'napcat') {
-      if (!confirm('⚠️ NapCat 属于非合规接入通道，存在账号风控风险。确定切换到 NapCat 吗？')) return
+      if (!window.confirm('NapCat 属于非合规接入通道，存在账号风控风险。确定切换到 NapCat 吗？')) return
     }
     setSwitching(true)
-    setMessage('')
+    setNotice(null)
     try {
       const res = await fetch('/api/channel', {
         method: 'POST',
@@ -117,14 +326,23 @@ export default function SettingsPage() {
       })
       const data = await res.json()
       if (data.success) {
-        setConfig({ ...config, channel: { active: channel, switcherEnabled: config.channel?.switcherEnabled ?? false } })
-        setChannelState(data.data)
-        setMessage(`已切换到 ${channel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat'} 通道`)
+        setConfig({
+          ...config,
+          channel: { active: channel, switcherEnabled: config.channel?.switcherEnabled ?? false },
+        })
+        setChannelState(data.data as ChannelState)
+        const text = `已切换到 ${channel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat'} 通道`
+        setNotice({ text, tone: 'success' })
+        toast.success(text)
       } else {
-        setMessage(`切换失败: ${data.message}`)
+        const text = `切换失败: ${data.message}`
+        setNotice({ text, tone: 'danger' })
+        toast.danger('通道切换失败', { description: data.message })
       }
     } catch {
-      setMessage('切换失败: 请求异常')
+      const text = '切换失败: 请求异常'
+      setNotice({ text, tone: 'danger' })
+      toast.danger(text)
     } finally {
       setSwitching(false)
     }
@@ -133,43 +351,63 @@ export default function SettingsPage() {
   const handleSave = async () => {
     if (!config) return
     setSaving(true)
-    setMessage('')
-    const effectiveChannel = config.channel?.switcherEnabled === true && config.channel.active === 'napcat'
-      ? 'napcat'
-      : 'qqbot'
-    const payload = {
-      ...config,
-      // switcherEnabled 只允许在配置文件中修改，提交时不下发；active 按当前有效值提交
-      channel: { active: effectiveChannel },
+    setNotice(null)
+    try {
+      const payload = buildConfigSavePayload(config)
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await res.json()
+      if (data.success) {
+        const text = data.message || '保存成功，热重载已触发'
+        setNotice({ text, tone: 'success' })
+        toast.success('配置已保存', { description: text })
+        await loadChannel()
+      } else {
+        const text = `保存失败: ${data.message}`
+        setNotice({ text, tone: 'danger' })
+        toast.danger('保存失败', { description: data.message || '请检查配置后重试' })
+      }
+    } catch {
+      const text = '保存失败: 请求异常'
+      setNotice({ text, tone: 'danger' })
+      toast.danger(text)
+    } finally {
+      setSaving(false)
     }
-    const res = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    const data = await res.json()
-    setMessage(data.success ? '保存成功，热重载已触发' : `保存失败: ${data.message}`)
-    setSaving(false)
   }
 
   const handleReset = async () => {
-    if (!confirm('确定要恢复默认配置吗？当前所有配置将被覆盖。')) return
+    if (!window.confirm('确定要恢复默认配置吗？当前所有配置将被覆盖。')) return
     setSaving(true)
-    setMessage('')
-    const res = await fetch('/api/config/reset', { method: 'POST' })
-    const data = await res.json()
-    if (data.success && data.data) {
-      setConfig(data.data)
-      setMessage('已恢复默认配置')
-    } else {
-      setMessage(`恢复失败: ${data.message}`)
+    setNotice(null)
+    try {
+      const res = await fetch('/api/config/reset', { method: 'POST' })
+      const data = await res.json()
+      if (data.success && data.data) {
+        setConfig(data.data as Config)
+        setNotice({ text: '已恢复默认配置', tone: 'success' })
+        toast.success('已恢复默认配置')
+        await loadChannel()
+      } else {
+        const text = `恢复失败: ${data.message}`
+        setNotice({ text, tone: 'danger' })
+        toast.danger(text)
+      }
+    } catch {
+      setNotice({ text: '恢复失败: 请求异常', tone: 'danger' })
+      toast.danger('恢复失败: 请求异常')
+    } finally {
+      setSaving(false)
     }
-    setSaving(false)
   }
 
   const handleRestart = async () => {
-    if (!confirm('确定要重启服务吗？页面会短暂断开后自动恢复。')) return
-    setMessage('服务正在重启，请稍候...')
+    if (!window.confirm('确定要重启服务吗？页面会短暂断开后自动恢复。')) return
+    setNotice({ text: '服务正在重启，请稍候...', tone: 'accent' })
+    toast.info('服务正在重启', { description: '页面会短暂断开后自动恢复' })
     try {
       await fetch('/api/system/restart', { method: 'POST' })
     } catch {
@@ -212,7 +450,7 @@ export default function SettingsPage() {
         ws.onerror = () => { clearTimeout(timeout); reject(new Error('连接失败')) }
       })
     } catch (err) {
-      setTestResult({ status: 'error', message: `❌ WS 连接失败: ${(err as Error).message}` })
+      setTestResult({ status: 'error', message: `WS 连接失败: ${(err as Error).message}` })
       return
     }
 
@@ -228,451 +466,607 @@ export default function SettingsPage() {
       if (data.status === 'ok' && data.data?.user_id) {
         setTestResult({
           status: 'success',
-          message: `✅ 连接正常 — ${data.data.nickname} (${data.data.user_id})`,
+          message: `连接正常 — ${data.data.nickname} (${data.data.user_id})`,
         })
       } else {
         setTestResult({
           status: 'partial',
-          message: `⚠️ WS 已连接，但无法获取数据: ${data.message || '未知错误'}`,
+          message: `WS 已连接，但无法获取数据: ${data.message || '未知错误'}`,
         })
       }
     } catch (err) {
       setTestResult({
         status: 'partial',
-        message: `⚠️ WS 已连接，但 API 请求失败: ${(err as Error).message}`,
+        message: `WS 已连接，但 API 请求失败: ${(err as Error).message}`,
       })
     }
   }
 
-  if (loading || !config) return <div className="flex items-center justify-center h-full">加载中...</div>
+  if (loading || !config) {
+    return <PageLoading text={loading ? '加载配置中...' : '暂无可编辑配置'} />
+  }
 
   const switcherEnabled = config.channel?.switcherEnabled === true
   const activeChannel: 'qqbot' | 'napcat' = channelState?.active
     ?? (switcherEnabled && config.channel?.active === 'napcat' ? 'napcat' : 'qqbot')
+  const ai = config.ai ?? EMPTY_AI
+  const commands = config.commands ?? EMPTY_COMMANDS
+  const commandDefinitions = commands.definitions ?? []
+  const clientSecretMasked = isMaskedSecretPlaceholder(config.qqbot?.clientSecret)
 
   return (
-    <div className="space-y-6">
-      <h1 className="text-2xl font-bold">配置管理</h1>
+    <div className="space-y-5 animate-fade-in">
+      {/* 页头 */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-xs font-medium uppercase tracking-[0.18em] text-muted">Workspace</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">系统设置</h1>
+          <p className="mt-1 text-sm text-muted">
+            通道凭证、AI 聊天、语音回复、命令与日志策略 · 保存后由既有后端触发热重载
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip color={activeChannel === 'qqbot' ? 'success' : 'warning'} size="md" variant="soft">
+            <Radio className="size-3.5" />
+            当前通道：{activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat'}
+          </Chip>
+          <Chip color={switcherEnabled ? 'warning' : 'default'} size="md" variant="soft">
+            {switcherEnabled ? '通道切换器已开启' : '通道切换器未开启'}
+          </Chip>
+        </div>
+      </div>
+
+      {notice && (
+        <Alert status={notice.tone} className="animate-fade-in">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>{notice.text}</Alert.Title>
+          </Alert.Content>
+        </Alert>
+      )}
 
       {/* 消息通道 */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">消息通道</h2>
-        <p className="text-sm text-muted-foreground">当前机器人消息接入通道</p>
-
-        <div className="flex items-center gap-3 flex-wrap">
-          <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-medium ${
-            activeChannel === 'qqbot'
-              ? 'bg-primary/10 text-primary'
-              : 'bg-amber-50 text-amber-700 border border-amber-200'
-          }`}>
+      <SectionCard
+        icon={Radio}
+        title="消息通道"
+        description="当前机器人消息接入通道；switcherEnabled 只允许在配置文件中修改"
+        tone="bg-accent-soft text-accent-soft-foreground"
+      >
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Chip
+            color={activeChannel === 'qqbot' ? 'success' : 'warning'}
+            size="md"
+            variant="soft"
+          >
             {activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat（高风险）'}
-          </span>
+          </Chip>
           {channelState && (
-            <span className="text-xs text-muted-foreground">
+            <span className="text-xs text-muted">
               {activeChannel === 'qqbot'
-                ? `连接状态: ${channelState.qqbotStatus}${channelState.qqbotConfigured ? '' : '（未配置 AppID/ClientSecret）'}`
-                : `连接状态: ${channelState.napcatStatus}`}
+                ? `连接状态：${channelState.qqbotStatus}${channelState.qqbotConfigured ? '' : '（未配置 AppID/ClientSecret）'}`
+                : `连接状态：${channelState.napcatStatus}`}
             </span>
           )}
         </div>
 
         {switcherEnabled ? (
-          <div className="space-y-2">
-            <div className="flex gap-3">
-              <button
-                type="button"
-                onClick={() => handleSwitchChannel('qqbot')}
-                disabled={switching || activeChannel === 'qqbot'}
-                className={`rounded-lg border-2 px-4 py-2 text-sm font-medium transition-colors disabled:opacity-60 ${
-                  activeChannel === 'qqbot' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'
-                }`}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap gap-2.5">
+              <Button
+                variant={activeChannel === 'qqbot' ? 'primary' : 'secondary'}
+                onPress={() => { void handleSwitchChannel('qqbot') }}
+                isDisabled={switching || activeChannel === 'qqbot'}
               >
                 QQ 官方机器人
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSwitchChannel('napcat')}
-                disabled={switching || activeChannel === 'napcat'}
-                className={`rounded-lg border-2 px-4 py-2 text-sm font-medium transition-colors disabled:opacity-60 ${
-                  activeChannel === 'napcat' ? 'border-amber-500 bg-amber-50 text-amber-700' : 'border-muted hover:border-muted-foreground/30'
-                }`}
+              </Button>
+              <Button
+                variant={activeChannel === 'napcat' ? 'danger' : 'danger-soft'}
+                onPress={() => { void handleSwitchChannel('napcat') }}
+                isDisabled={switching || activeChannel === 'napcat'}
               >
                 NapCat（高风险）
-              </button>
+              </Button>
             </div>
-            <p className="text-xs text-amber-600">⚠️ NapCat 属于非合规接入通道，存在账号风控风险，仅作为临时备选路线。</p>
+            <Alert status="warning">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Description>
+                  NapCat 属于非合规接入通道，存在账号风控风险，仅作为临时备选路线。
+                </Alert.Description>
+              </Alert.Content>
+            </Alert>
           </div>
         ) : (
-          <p className="text-xs text-muted-foreground">
-            通道切换未启用（如需切换，请在配置文件中将 channel.switcherEnabled 设为 true）。
-          </p>
+          <div className="flex items-start gap-2 rounded-2xl border border-border/60 bg-default/40 px-4 py-3 text-xs leading-5 text-muted">
+            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-success" />
+            <span>
+              通道切换未启用（如需切换，请在配置文件中将 <code className="font-mono">channel.switcherEnabled</code> 设为 true）。
+              当前固定使用 QQ 官方机器人单聊模式，旧 NapCat WebSocket 区域已折叠隐藏。
+            </span>
+          </div>
         )}
 
-        <div className="grid gap-4 md:grid-cols-2 border-t pt-4">
-          <div>
-            <label className="mb-1 block text-sm font-medium">QQ 机器人 AppID</label>
-            <input
+        <div className="grid gap-4 border-t border-border/50 pt-4 md:grid-cols-2">
+          <Field label="QQ 机器人 AppID" htmlFor="cfg-qqbot-appid">
+            <Input
+              id="cfg-qqbot-appid"
               type="text"
               value={config.qqbot?.appId || ''}
-              onChange={(e) => setConfig({ ...config, qqbot: { appId: e.target.value, clientSecret: config.qqbot?.clientSecret || '' } })}
+              onChange={(e) => setConfig({
+                ...config,
+                qqbot: { appId: e.target.value, clientSecret: config.qqbot?.clientSecret || '' },
+              })}
               placeholder="AppID"
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm"
+              className="w-full font-mono"
             />
-          </div>
-          <div>
-            <label className="mb-1 block text-sm font-medium">QQ 机器人 ClientSecret</label>
-            <MaskedInput
+          </Field>
+
+          <Field
+            label={
+              <span className="inline-flex items-center gap-2">
+                QQ 机器人 ClientSecret
+                {clientSecretMasked && (
+                  <Chip color="success" size="sm" variant="soft">已脱敏</Chip>
+                )}
+              </span>
+            }
+            htmlFor="cfg-qqbot-secret"
+          >
+            <SecretInput
+              id="cfg-qqbot-secret"
               value={config.qqbot?.clientSecret || ''}
-              onChange={(v) => setConfig({ ...config, qqbot: { appId: config.qqbot?.appId || '', clientSecret: v } })}
+              onChange={(v) => setConfig({
+                ...config,
+                qqbot: { appId: config.qqbot?.appId || '', clientSecret: v },
+              })}
               placeholder="ClientSecret"
             />
-          </div>
+          </Field>
         </div>
-      </div>
+      </SectionCard>
 
-      {/* WS（NapCat） */}
+      {/* WS（旧 NapCat，仅在开启切换器时展示） */}
       {switcherEnabled && (
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">WebSocket 连接</h2>
-        <div>
-          <label className="mb-1 block text-sm font-medium">WS 地址</label>
-          <div className="flex gap-2">
-            <input type="text" value={config.ws.url} onChange={(e) => setConfig({ ...config, ws: { ...config.ws, url: e.target.value } })} className="flex h-10 flex-1 rounded-md border border-input bg-background px-3 py-2 font-mono text-sm" />
-            <button
-              onClick={handleTestConnection}
-              disabled={testResult.status === 'testing'}
-              className="inline-flex items-center justify-center rounded-md border bg-background px-4 py-2 text-sm font-medium hover:bg-accent disabled:opacity-50 shrink-0"
-            >
-              {testResult.status === 'testing' ? '测试中...' : '测试连接'}
-            </button>
-          </div>
-          {/* Test result shown right below the button area */}
-          {testResult.status !== 'idle' && (
-            <div className={`mt-2 rounded-lg px-3 py-2 text-sm animate-fade-in ${
-              testResult.status === 'success' ? 'bg-green-50 text-green-700 border border-green-200' :
-              testResult.status === 'partial' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
-              testResult.status === 'error' ? 'bg-red-50 text-red-700 border border-red-200' :
-              'bg-muted text-muted-foreground'
-            }`}>
-              {testResult.message}
+        <SectionCard
+          icon={Cable}
+          title="WebSocket 连接（旧 NapCat 通道）"
+          description="仅 NapCat 兼容通道使用；开启通道切换器后展示"
+          tone="bg-warning-soft text-warning-soft-foreground"
+        >
+          <Field label="WS 地址" htmlFor="cfg-ws-url">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input
+                id="cfg-ws-url"
+                type="text"
+                value={config.ws.url}
+                onChange={(e) => setConfig({ ...config, ws: { ...config.ws, url: e.target.value } })}
+                placeholder="ws://127.0.0.1:3001"
+                className="w-full flex-1 font-mono"
+              />
+              <Button
+                variant="secondary"
+                onPress={() => { void handleTestConnection() }}
+                isDisabled={testResult.status === 'testing'}
+                className="shrink-0"
+              >
+                {testResult.status === 'testing' ? <Spinner size="sm" color="current" /> : <RefreshCw className="size-4" />}
+                {testResult.status === 'testing' ? '测试中...' : '测试连接'}
+              </Button>
             </div>
+          </Field>
+
+          {testResult.status !== 'idle' && (
+            <Alert status={TEST_ALERT_STATUS[testResult.status]} className="animate-fade-in">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Title>{testResult.message}</Alert.Title>
+              </Alert.Content>
+            </Alert>
           )}
-        </div>
-        <div>
-          <label className="mb-1 block text-sm font-medium">WS Token</label>
-          <MaskedInput value={config.ws.token} onChange={(v) => setConfig({ ...config, ws: { ...config.ws, token: v } })} placeholder="access_token" />
-        </div>
-        <div className="flex items-center gap-4">
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" checked={config.ws.reconnect} onChange={(e) => setConfig({ ...config, ws: { ...config.ws, reconnect: e.target.checked } })} className="h-4 w-4" />
-            自动重连
-          </label>
-        </div>
-        <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-sm font-medium">重连间隔 (ms)</label>
-            <input type="number" value={config.ws.reconnectInterval} onChange={(e) => setConfig({ ...config, ws: { ...config.ws, reconnectInterval: parseInt(e.target.value) || 5000 } })} className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" />
+
+          <Field label="WS Token" htmlFor="cfg-ws-token">
+            <SecretInput
+              id="cfg-ws-token"
+              value={config.ws.token}
+              onChange={(v) => setConfig({ ...config, ws: { ...config.ws, token: v } })}
+              placeholder="access_token"
+              maskedHint={false}
+              hint={
+                <p className="text-xs text-muted">
+                  服务端会对掩码值做保底不覆盖处理；如需更换请直接输入新 Token。
+                </p>
+              }
+            />
+          </Field>
+
+          <Switch
+            isSelected={config.ws.reconnect}
+            onChange={(isSelected) => setConfig({ ...config, ws: { ...config.ws, reconnect: isSelected } })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm font-medium text-foreground">自动重连</span>
+            </Switch.Content>
+          </Switch>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <Field label="重连间隔 (ms)" htmlFor="cfg-ws-interval">
+              <Input
+                id="cfg-ws-interval"
+                type="number"
+                value={String(config.ws.reconnectInterval)}
+                onChange={(e) => setConfig({ ...config, ws: { ...config.ws, reconnectInterval: parseInt(e.target.value) || 5000 } })}
+                className="w-full"
+              />
+            </Field>
+            <Field label="最大重连间隔 (ms)" htmlFor="cfg-ws-max-interval">
+              <Input
+                id="cfg-ws-max-interval"
+                type="number"
+                value={String(config.ws.maxReconnectInterval)}
+                onChange={(e) => setConfig({ ...config, ws: { ...config.ws, maxReconnectInterval: parseInt(e.target.value) || 30000 } })}
+                className="w-full"
+              />
+            </Field>
           </div>
-          <div>
-            <label className="mb-1 block text-sm font-medium">最大重连间隔 (ms)</label>
-            <input type="number" value={config.ws.maxReconnectInterval} onChange={(e) => setConfig({ ...config, ws: { ...config.ws, maxReconnectInterval: parseInt(e.target.value) || 30000 } })} className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" />
-          </div>
-        </div>
-      </div>
+        </SectionCard>
       )}
 
-      {/* Voice Reply */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">语音回复</h2>
-        <p className="text-sm text-muted-foreground">收到私聊消息时的回复方式</p>
+      {/* AI 聊天 */}
+      <SectionCard
+        icon={Sparkles}
+        title="AI 聊天"
+        description="接入大语言模型，实现智能对话回复"
+        tone="bg-accent-soft text-accent-soft-foreground"
+      >
+        <Switch
+          isSelected={ai.enabled}
+          onChange={(isSelected) => updateAi({ enabled: isSelected })}
+        >
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+            <div>
+              <span className="text-sm font-medium text-foreground">启用 AI 回复</span>
+              <p className="text-xs text-muted">开启后私聊消息将由 AI 处理回复</p>
+            </div>
+          </Switch.Content>
+        </Switch>
 
-        <label className="flex items-center gap-3 rounded-lg border px-4 py-3 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={config.voiceReply?.allowUserOverride || false}
-            onChange={(e) => setConfig({ ...config, voiceReply: { ...config.voiceReply, allowUserOverride: e.target.checked } })}
-            className="h-4 w-4"
-          />
-          <div>
-            <div className="text-sm font-medium">允许用户自定义</div>
-            <div className="text-xs text-muted-foreground">用户可通过 /response-type 命令自行设置回复模式</div>
-          </div>
-        </label>
-
-        <div className={`flex gap-3 ${config.voiceReply?.allowUserOverride ? 'opacity-40 pointer-events-none' : ''}`}>
-          <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.voiceReply?.mode === 'off' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-            <input type="radio" name="voiceReply" value="off" checked={config.voiceReply?.mode === 'off'} onChange={() => setConfig({ ...config, voiceReply: { ...config.voiceReply, mode: 'off' } })} className="h-4 w-4" />
-            <div><div className="text-sm font-medium">关闭</div><div className="text-xs text-muted-foreground">文本回复</div></div>
-          </label>
-          <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.voiceReply?.mode === 'always' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-            <input type="radio" name="voiceReply" value="always" checked={config.voiceReply?.mode === 'always'} onChange={() => setConfig({ ...config, voiceReply: { ...config.voiceReply, mode: 'always' } })} className="h-4 w-4" />
-            <div><div className="text-sm font-medium">始终语音回复</div><div className="text-xs text-muted-foreground">消息转语音</div></div>
-          </label>
-          <label className="flex items-center gap-2 rounded-lg border-2 border-muted px-4 py-3 opacity-50 cursor-not-allowed" title="需要接入大语言模型后可用">
-            <input type="radio" name="voiceReply" value="auto" disabled className="h-4 w-4" />
-            <div><div className="text-sm font-medium">自动</div><div className="text-xs text-muted-foreground">AI 判断</div></div>
-          </label>
-        </div>
-
-        {config.voiceReply?.allowUserOverride && (
-          <p className="text-xs text-amber-600">⚠️ 用户自定义已开启，全局回复模式设置已禁用</p>
-        )}
-        <p className="text-xs text-muted-foreground">音色: {config.tts?.voice || '茉莉'} · 风格: {config.tts?.style || '温柔'}</p>
-      </div>
-
-      {/* AI */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">AI 聊天</h2>
-        <p className="text-sm text-muted-foreground">接入大语言模型，实现智能对话回复</p>
-
-        <label className="flex items-center gap-3 rounded-lg border px-4 py-3 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={config.ai?.enabled || false}
-            onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, enabled: e.target.checked } })}
-            className="h-4 w-4"
-          />
-          <div>
-            <div className="text-sm font-medium">启用 AI 回复</div>
-            <div className="text-xs text-muted-foreground">开启后私聊消息将由 AI 处理回复</div>
-          </div>
-        </label>
-
-        <div>
-          <label className="mb-1 block text-sm font-medium">系统提示词</label>
-          <textarea
-            value={config.ai?.systemPrompt || ''}
-            onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, systemPrompt: e.target.value } })}
+        <Field
+          label="系统提示词"
+          htmlFor="cfg-ai-system-prompt"
+          hint="定义 AI 的角色和行为规则，所有用户共享此提示词。语音模式会自动追加简洁回复规则。"
+        >
+          <TextArea
+            id="cfg-ai-system-prompt"
+            value={ai.systemPrompt || ''}
+            onChange={(e) => updateAi({ systemPrompt: e.target.value })}
             placeholder="你是一个友好、有帮助的 AI 助手。请用中文回复。"
             rows={4}
-            className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm resize-y min-h-[80px]"
+            className="w-full"
           />
-          <p className="mt-1 text-xs text-muted-foreground">定义 AI 的角色和行为规则，所有用户共享此提示词。语音模式会自动追加简洁回复规则。</p>
-        </div>
+        </Field>
 
-        <div>
-          <label className="mb-1 block text-sm font-medium">API 地址</label>
-          <input
+        <Field label="API 地址" htmlFor="cfg-ai-base-url">
+          <Input
+            id="cfg-ai-base-url"
             type="text"
-            value={config.ai?.baseUrl || ''}
-            onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, baseUrl: e.target.value } })}
+            value={ai.baseUrl || ''}
+            onChange={(e) => updateAi({ baseUrl: e.target.value })}
             placeholder="https://api.openai.com/v1"
-            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm"
+            className="w-full font-mono"
           />
-        </div>
+        </Field>
 
-        <div>
-          <label className="mb-1 block text-sm font-medium">API Key</label>
-          <MaskedInput
-            value={config.ai?.apiKey || ''}
-            onChange={(v) => setConfig({ ...config, ai: { ...config.ai!, apiKey: v } })}
+        <Field label="API Key" htmlFor="cfg-ai-api-key">
+          <SecretInput
+            id="cfg-ai-api-key"
+            value={ai.apiKey || ''}
+            onChange={(v) => updateAi({ apiKey: v })}
             placeholder="sk-..."
           />
-        </div>
+        </Field>
 
         <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-sm font-medium">模型名称</label>
-            <input
+          <Field label="模型名称" htmlFor="cfg-ai-model">
+            <Input
+              id="cfg-ai-model"
               type="text"
-              value={config.ai?.model || ''}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, model: e.target.value } })}
+              value={ai.model || ''}
+              onChange={(e) => updateAi({ model: e.target.value })}
               placeholder="gpt-4o"
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="w-full"
             />
-          </div>
-          <div>
-            <label className="mb-1 block text-sm font-medium">最大 Token 数</label>
-            <input
+          </Field>
+          <Field label="最大 Token 数" htmlFor="cfg-ai-max-tokens">
+            <Input
+              id="cfg-ai-max-tokens"
               type="number"
-              value={config.ai?.maxTokens || 2048}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, maxTokens: parseInt(e.target.value) || 2048 } })}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              value={String(ai.maxTokens || 2048)}
+              onChange={(e) => updateAi({ maxTokens: parseInt(e.target.value) || 2048 })}
+              className="w-full"
             />
-          </div>
+          </Field>
         </div>
 
         <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-sm font-medium">Temperature</label>
-            <input
+          <Field label="Temperature" htmlFor="cfg-ai-temperature">
+            <Input
+              id="cfg-ai-temperature"
               type="number"
               step="0.1"
-              min="0"
-              max="2"
-              value={config.ai?.temperature || 0.7}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, temperature: parseFloat(e.target.value) || 0.7 } })}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              min={0}
+              max={2}
+              value={String(ai.temperature || 0.7)}
+              onChange={(e) => updateAi({ temperature: parseFloat(e.target.value) || 0.7 })}
+              className="w-full"
             />
-          </div>
-          <div>
-            <label className="mb-1 block text-sm font-medium">上下文轮数</label>
-            <input
+          </Field>
+          <Field label="上下文轮数" htmlFor="cfg-ai-context-rounds">
+            <Input
+              id="cfg-ai-context-rounds"
               type="number"
-              min="1"
-              max="50"
-              value={config.ai?.maxContextRounds || 10}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, maxContextRounds: parseInt(e.target.value) || 10 } })}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              min={1}
+              max={50}
+              value={String(ai.maxContextRounds || 10)}
+              onChange={(e) => updateAi({ maxContextRounds: parseInt(e.target.value) || 10 })}
+              className="w-full"
             />
-          </div>
+          </Field>
         </div>
 
-        <div>
-          <label className="mb-2 block text-sm font-medium">默认回复方式</label>
-          <div className="flex gap-3">
-            <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.ai?.defaultReplyType === 'text' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-              <input type="radio" name="aiReplyType" value="text" checked={config.ai?.defaultReplyType === 'text'} onChange={() => setConfig({ ...config, ai: { ...config.ai!, defaultReplyType: 'text' } })} className="h-4 w-4" />
-              <div><div className="text-sm font-medium">文本</div></div>
-            </label>
-            <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.ai?.defaultReplyType === 'voice' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-              <input type="radio" name="aiReplyType" value="voice" checked={config.ai?.defaultReplyType === 'voice'} onChange={() => setConfig({ ...config, ai: { ...config.ai!, defaultReplyType: 'voice' } })} className="h-4 w-4" />
-              <div><div className="text-sm font-medium">语音</div></div>
-            </label>
-          </div>
-        </div>
+        <Field label="默认回复方式">
+          <OptionPills
+            value={ai.defaultReplyType}
+            onChange={(value) => updateAi({ defaultReplyType: value })}
+            options={[
+              { value: 'text', label: '文本' },
+              { value: 'voice', label: '语音' },
+            ]}
+          />
+        </Field>
 
-        <div className="flex flex-col gap-3">
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={config.ai?.debugContext || false}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, debugContext: e.target.checked } })}
-              className="h-4 w-4"
-            />
-            记录模型上下文（调试模式）
-          </label>
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={config.ai?.fileReplyEnabled || false}
-              onChange={(e) => setConfig({ ...config, ai: { ...config.ai!, fileReplyEnabled: e.target.checked } })}
-              className="h-4 w-4"
-            />
-            收到文件时触发 AI 回复
-          </label>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Switch
+            isSelected={ai.debugContext}
+            onChange={(isSelected) => updateAi({ debugContext: isSelected })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm text-foreground">记录模型上下文（调试模式）</span>
+            </Switch.Content>
+          </Switch>
+          <Switch
+            isSelected={ai.fileReplyEnabled}
+            onChange={(isSelected) => updateAi({ fileReplyEnabled: isSelected })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm text-foreground">收到文件时触发 AI 回复</span>
+            </Switch.Content>
+          </Switch>
         </div>
+      </SectionCard>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        {/* 语音回复 */}
+        <SectionCard
+          icon={Volume2}
+          title="语音回复"
+          description="收到私聊消息时的回复方式"
+          tone="bg-success-soft text-success-soft-foreground"
+        >
+          <Switch
+            isSelected={config.voiceReply?.allowUserOverride || false}
+            onChange={(isSelected) => setConfig({
+              ...config,
+              voiceReply: { ...config.voiceReply, allowUserOverride: isSelected },
+            })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <div>
+                <span className="text-sm font-medium text-foreground">允许用户自定义</span>
+                <p className="text-xs text-muted">用户可通过 /response-type 命令自行设置回复模式</p>
+              </div>
+            </Switch.Content>
+          </Switch>
+
+          <OptionPills
+            disabled={config.voiceReply?.allowUserOverride}
+            value={config.voiceReply?.mode ?? 'off'}
+            onChange={(mode) => setConfig({ ...config, voiceReply: { ...config.voiceReply, mode } })}
+            options={[
+              { value: 'off', label: '关闭', description: '文本回复' },
+              { value: 'always', label: '始终语音回复', description: '消息转语音' },
+              { value: 'auto', label: '自动', description: 'AI 判断', disabled: true },
+            ]}
+          />
+
+          {config.voiceReply?.allowUserOverride && (
+            <p className="text-xs text-warning">用户自定义已开启，全局回复模式设置已禁用</p>
+          )}
+
+          <p className="text-xs text-muted">
+            音色：{config.tts?.voice || '茉莉'} · 风格：{config.tts?.style || '温柔'}
+          </p>
+        </SectionCard>
+
+        {/* 好友请求 */}
+        <SectionCard
+          icon={MessageSquare}
+          title="好友请求"
+          description="收到好友申请时的处理方式"
+          tone="bg-warning-soft text-warning-soft-foreground"
+        >
+          <OptionPills
+            value={config.friendRequest?.mode ?? 'auto'}
+            onChange={(mode) => setConfig({ ...config, friendRequest: { ...config.friendRequest, mode } })}
+            options={[
+              { value: 'auto', label: '自动同意', description: '直接添加为好友' },
+              { value: 'manual', label: '手动同意', description: '在好友请求中处理' },
+            ]}
+          />
+
+          <Field
+            label="欢迎消息"
+            htmlFor="cfg-friend-welcome"
+            hint="添加好友成功后自动发送，不调用 AI，但会记录到对话上下文"
+          >
+            <TextArea
+              id="cfg-friend-welcome"
+              value={config.friendRequest?.welcomeMessage || ''}
+              onChange={(e) => setConfig({ ...config, friendRequest: { ...config.friendRequest, welcomeMessage: e.target.value } })}
+              placeholder="添加好友后自动发送的消息（留空则不发送）"
+              rows={3}
+              className="w-full"
+            />
+          </Field>
+        </SectionCard>
       </div>
 
       {/* 命令管理 */}
-      <div className="border rounded-lg p-4">
-        <h3 className="text-lg font-medium mb-3">命令管理</h3>
+      <SectionCard
+        icon={Terminal}
+        title="命令管理"
+        description="控制命令系统总开关、用户覆盖权限与各命令启用状态"
+        tone="bg-default/70 text-default-foreground"
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Switch
+            isSelected={commands.enabled}
+            onChange={(isSelected) => updateCommands({ enabled: isSelected })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm text-foreground">启用命令系统</span>
+            </Switch.Content>
+          </Switch>
 
-        <label className="flex items-center gap-2 mb-3">
-          <input
-            type="checkbox"
-            checked={config.commands?.enabled ?? true}
-            onChange={(e) =>
-              setConfig({
-                ...config,
-                commands: { ...(config.commands || { enabled: true, prefix: '/', allowUserOverride: false, definitions: [] }), enabled: e.target.checked },
-              })
-            }
-          />
-          <span>启用命令系统</span>
-        </label>
+          <Switch
+            isSelected={commands.allowUserOverride}
+            onChange={(isSelected) => updateCommands({ allowUserOverride: isSelected })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm text-foreground">允许用户自定义回复模式</span>
+            </Switch.Content>
+          </Switch>
+        </div>
 
-        <label className="flex items-center gap-2 mb-4">
-          <input
-            type="checkbox"
-            checked={config.commands?.allowUserOverride ?? false}
-            onChange={(e) =>
-              setConfig({
-                ...config,
-                commands: { ...(config.commands || { enabled: true, prefix: '/', allowUserOverride: false, definitions: [] }), allowUserOverride: e.target.checked },
-              })
-            }
-          />
-          <span>允许用户自定义回复模式</span>
-        </label>
-
-        {config.commands?.definitions && config.commands.definitions.length > 0 && (
+        {commandDefinitions.length > 0 ? (
           <div className="space-y-2">
-            <p className="text-sm text-gray-500 mb-2">命令列表：</p>
-            {config.commands.definitions.map((def, i) => (
-              <label key={def.name} className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={def.enabled}
-                  onChange={(e) => {
-                    const defs = [...(config.commands?.definitions || [])]
-                    defs[i] = { ...defs[i], enabled: e.target.checked }
-                    setConfig({
-                      ...config,
-                      commands: { ...(config.commands || { enabled: true, prefix: '/', allowUserOverride: false, definitions: [] }), definitions: defs },
-                    })
-                  }}
-                />
-                <span className="font-mono">/{def.name}</span>
-                <span className="text-gray-400">— {def.description}</span>
-              </label>
-            ))}
+            <p className="text-xs font-medium text-muted">命令列表：</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {commandDefinitions.map((def, i) => (
+                <div key={def.name} className="soft-panel rounded-2xl px-3.5 py-2.5">
+                  <Checkbox
+                    isSelected={def.enabled}
+                    onChange={(checked) => {
+                      const defs = [...(config.commands?.definitions || [])]
+                      defs[i] = { ...defs[i], enabled: checked }
+                      updateCommands({ definitions: defs })
+                    }}
+                  >
+                    <Checkbox.Content>
+                      <Checkbox.Control>
+                        <Checkbox.Indicator />
+                      </Checkbox.Control>
+                      <span className="font-mono text-xs font-medium text-foreground">/{def.name}</span>
+                      <span className="text-xs text-muted">— {def.description}</span>
+                    </Checkbox.Content>
+                  </Checkbox>
+                </div>
+              ))}
+            </div>
           </div>
+        ) : (
+          <p className="text-xs text-muted">当前没有可配置的命令定义</p>
         )}
+      </SectionCard>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        {/* 平台认证 */}
+        <SectionCard
+          icon={KeyRound}
+          title="平台认证"
+          description="管理登录控制台所用的访问 Token"
+          tone="bg-accent-soft text-accent-soft-foreground"
+        >
+          <Field label="登录 Token" htmlFor="cfg-auth-token" hint="修改后需要重新登录">
+            <SecretInput
+              id="cfg-auth-token"
+              value={config.auth.token}
+              onChange={(v) => setConfig({ ...config, auth: { ...config.auth, token: v } })}
+              placeholder="登录凭证"
+              maskedHint={false}
+            />
+          </Field>
+        </SectionCard>
+
+        {/* 日志 */}
+        <SectionCard
+          icon={Logs}
+          title="日志"
+          description="控制内存日志上限与文件持久化"
+          tone="bg-success-soft text-success-soft-foreground"
+        >
+          <Field label="最大日志条数" htmlFor="cfg-log-max-entries">
+            <Input
+              id="cfg-log-max-entries"
+              type="number"
+              value={String(config.log.maxEntries)}
+              onChange={(e) => setConfig({ ...config, log: { ...config.log, maxEntries: parseInt(e.target.value) || 5000 } })}
+              className="w-48"
+            />
+          </Field>
+
+          <Switch
+            isSelected={config.log.persistToFile}
+            onChange={(isSelected) => setConfig({ ...config, log: { ...config.log, persistToFile: isSelected } })}
+          >
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <span className="text-sm text-foreground">持久化到文件</span>
+            </Switch.Content>
+          </Switch>
+        </SectionCard>
       </div>
 
-      {/* Friend Request */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">好友请求</h2>
-        <p className="text-sm text-muted-foreground">收到好友申请时的处理方式</p>
-        <div className="flex gap-3">
-          <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.friendRequest?.mode === 'auto' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-            <input type="radio" name="friendRequest" value="auto" checked={config.friendRequest?.mode === 'auto'} onChange={() => setConfig({ ...config, friendRequest: { ...config.friendRequest, mode: 'auto' } })} className="h-4 w-4" />
-            <div><div className="text-sm font-medium">自动同意</div><div className="text-xs text-muted-foreground">直接添加为好友</div></div>
-          </label>
-          <label className={`flex items-center gap-2 rounded-lg border-2 px-4 py-3 cursor-pointer transition-colors ${config.friendRequest?.mode === 'manual' ? 'border-primary bg-primary/5' : 'border-muted hover:border-muted-foreground/30'}`}>
-            <input type="radio" name="friendRequest" value="manual" checked={config.friendRequest?.mode === 'manual'} onChange={() => setConfig({ ...config, friendRequest: { ...config.friendRequest, mode: 'manual' } })} className="h-4 w-4" />
-            <div><div className="text-sm font-medium">手动同意</div><div className="text-xs text-muted-foreground">在好友请求中处理</div></div>
-          </label>
-        </div>
-        <div>
-          <label className="mb-1 block text-sm font-medium">欢迎消息</label>
-          <textarea
-            value={config.friendRequest?.welcomeMessage || ''}
-            onChange={(e) => setConfig({ ...config, friendRequest: { ...config.friendRequest, welcomeMessage: e.target.value } })}
-            placeholder="添加好友后自动发送的消息（留空则不发送）"
-            rows={3}
-            className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-          />
-          <p className="mt-1 text-xs text-muted-foreground">添加好友成功后自动发送，不调用 AI，但会记录到对话上下文</p>
-        </div>
-      </div>
-
-      {/* Auth */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">平台认证</h2>
-        <div>
-          <label className="mb-1 block text-sm font-medium">登录 Token</label>
-          <MaskedInput value={config.auth.token} onChange={(v) => setConfig({ ...config, auth: { ...config.auth, token: v } })} placeholder="登录凭证" />
-          <p className="mt-1 text-xs text-muted-foreground">修改后需要重新登录</p>
-        </div>
-      </div>
-
-      {/* Log */}
-      <div className="rounded-lg border p-6 space-y-4">
-        <h2 className="text-lg font-semibold">日志</h2>
-        <div>
-          <label className="mb-1 block text-sm font-medium">最大日志条数</label>
-          <input type="number" value={config.log.maxEntries} onChange={(e) => setConfig({ ...config, log: { ...config.log, maxEntries: parseInt(e.target.value) || 5000 } })} className="flex h-10 w-64 rounded-md border border-input bg-background px-3 py-2 text-sm" />
-        </div>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" checked={config.log.persistToFile} onChange={(e) => setConfig({ ...config, log: { ...config.log, persistToFile: e.target.checked } })} className="h-4 w-4" />
-          持久化到文件
-        </label>
-      </div>
-
-      {/* Save & Reset & Restart */}
-      <div className="flex items-center gap-4 flex-wrap">
-        <button onClick={handleSave} disabled={saving} className="inline-flex items-center justify-center rounded-md bg-primary px-6 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50">
+      {/* 保存 / 重置 / 重启 */}
+      <div className="sticky bottom-3 z-20 flex flex-wrap items-center gap-3 rounded-[1.5rem] border border-border/60 bg-surface/90 p-3.5 shadow-overlay backdrop-blur">
+        <Button onPress={() => { void handleSave() }} isDisabled={saving}>
+          {saving ? <Spinner size="sm" color="current" /> : <Save className="size-4" />}
           {saving ? '保存中...' : '保存配置'}
-        </button>
-        <button onClick={handleReset} disabled={saving} className="inline-flex items-center justify-center rounded-md border border-destructive/50 px-6 py-2.5 text-sm font-medium text-destructive hover:bg-destructive/10 disabled:opacity-50">
+        </Button>
+        <Button variant="danger-soft" onPress={() => { void handleReset() }} isDisabled={saving}>
+          <RotateCcw className="size-4" />
           恢复默认配置
-        </button>
-        <button onClick={handleRestart} className="inline-flex items-center justify-center rounded-md border border-orange-400/50 px-6 py-2.5 text-sm font-medium text-orange-600 hover:bg-orange-50">
+        </Button>
+        <Button variant="secondary" onPress={() => { void handleRestart() }}>
+          <RefreshCw className="size-4" />
           重启服务
-        </button>
-        {message && <span className={`text-sm ${message.includes('成功') || message.includes('恢复') || message.includes('重启') ? 'text-green-600' : 'text-destructive'}`}>{message}</span>}
+        </Button>
+        <span className="ml-auto hidden items-center gap-1.5 text-xs text-muted sm:inline-flex">
+          <History className="size-3.5" />
+          修改仅在点击「保存配置」后生效
+        </span>
       </div>
     </div>
   )
