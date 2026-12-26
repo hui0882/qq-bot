@@ -4,6 +4,14 @@ import { join } from 'path'
 import type { PlatformConfig, CommandDefinition } from '@/types/napcat'
 import { initializeDatabase } from './db/init'
 
+/** 配置接口返回给前端的密钥脱敏占位符（与设置页展示风格一致） */
+export const MASKED_SECRET = '••••••••'
+
+/** 判断提交值是否为脱敏占位符（兼容历史 '***' 与当前圆点掩码） */
+export function isMaskedSecretValue(value: unknown): boolean {
+  return value === '***' || value === MASKED_SECRET
+}
+
 /**
  * 合并默认命令定义与用户自定义定义
  * 以默认定义为基础，用用户同名项覆盖，再追加用户独有的项
@@ -347,8 +355,15 @@ class ConfigManager {
   }
 
   getMaskedConfig(): PlatformConfig {
-    // Return full config — frontend handles masking and reveal
-    return { ...this.config }
+    // qqbot.clientSecret 不在 GET /api/config 中明文返回；前端提交掩码时由 POST 路由保留原值
+    const clientSecret = this.config.qqbot?.clientSecret
+    return {
+      ...this.config,
+      qqbot: {
+        ...this.config.qqbot,
+        clientSecret: typeof clientSecret === 'string' && clientSecret.trim() ? MASKED_SECRET : '',
+      },
+    }
   }
 
   resetConfig(): PlatformConfig {

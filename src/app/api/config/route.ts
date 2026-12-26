@@ -1,6 +1,6 @@
 // src/app/api/config/route.ts
 import { NextRequest, NextResponse } from 'next/server'
-import { configManager } from '@/lib/config'
+import { configManager, isMaskedSecretValue } from '@/lib/config'
 import { validateAuth } from '@/lib/auth'
 
 export async function GET() {
@@ -41,11 +41,7 @@ export async function POST(request: NextRequest) {
       const qqbot = body.qqbot as Record<string, unknown>
       const qqbotClean: Record<string, unknown> = { ...qqbot }
       // clientSecret 为掩码或未提供时不覆盖已有值
-      if (
-        qqbot.clientSecret === '***' ||
-        qqbot.clientSecret === '••••••••' ||
-        qqbot.clientSecret === undefined
-      ) {
+      if (qqbot.clientSecret === undefined || isMaskedSecretValue(qqbot.clientSecret)) {
         delete qqbotClean.clientSecret
       }
       safePartial.qqbot = qqbotClean
@@ -55,7 +51,7 @@ export async function POST(request: NextRequest) {
       const ws = body.ws as Record<string, unknown>
       const wsClean: Record<string, unknown> = { ...ws }
       // Only include token if it's provided and not masked
-      if (ws.token === '***' || ws.token === '••••••••' || ws.token === undefined) {
+      if (ws.token === undefined || isMaskedSecretValue(ws.token)) {
         delete wsClean.token
       }
       safePartial.ws = wsClean
@@ -64,7 +60,7 @@ export async function POST(request: NextRequest) {
     if (body.tts) {
       const tts = body.tts as Record<string, unknown>
       const ttsClean: Record<string, unknown> = { ...tts }
-      if (tts.apiKey === '***' || tts.apiKey === '••••••••' || tts.apiKey === undefined) {
+      if (tts.apiKey === undefined || isMaskedSecretValue(tts.apiKey)) {
         delete ttsClean.apiKey
       }
       safePartial.tts = ttsClean
@@ -81,7 +77,7 @@ export async function POST(request: NextRequest) {
     if (body.auth) {
       const auth = body.auth as Record<string, unknown>
       // Only include auth if token is not masked
-      if (auth.token && auth.token !== '***' && auth.token !== '••••••••') {
+      if (auth.token && !isMaskedSecretValue(auth.token)) {
         safePartial.auth = auth
       }
     }
@@ -98,7 +94,7 @@ export async function POST(request: NextRequest) {
       const ai = body.ai as Record<string, unknown>
       const aiClean: Record<string, unknown> = { ...ai }
       // Only include apiKey if it's provided and not masked
-      if (ai.apiKey === '••••••••' || ai.apiKey === '***' || ai.apiKey === undefined) {
+      if (ai.apiKey === undefined || isMaskedSecretValue(ai.apiKey)) {
         delete aiClean.apiKey
       }
       safePartial.ai = aiClean
