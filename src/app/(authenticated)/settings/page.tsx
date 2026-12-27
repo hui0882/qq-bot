@@ -35,8 +35,13 @@ import { cn } from '@/lib/utils'
 import { PageLoading } from '@/components/loading'
 import {
   buildConfigSavePayload,
-  isMaskedSecretPlaceholder,
-  shouldShowMaskedHint,
+  DEFAULT_SECRET_VISIBILITY,
+  getCredentialInputType,
+  getSecretToggleLabel,
+  getVisibilityToggleLabel,
+  SECRET_FIELD_LABELS,
+  toggleCredentialReveal,
+  type SecretVisibilityField,
 } from '@/lib/ui/config'
 
 interface Config {
@@ -108,6 +113,16 @@ const EMPTY_AI = {
   systemPrompt: '',
 }
 
+const EMPTY_TTS = {
+  enabled: false,
+  apiUrl: '',
+  apiKey: '',
+  model: '',
+  voice: '',
+  style: '',
+  format: 'wav',
+}
+
 const EMPTY_COMMANDS = {
   enabled: true,
   prefix: '/',
@@ -172,57 +187,64 @@ function Field({
   )
 }
 
+function SecretHint({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="flex items-start gap-1.5 text-xs leading-5 text-muted">
+      <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success" />
+      <span>{children}</span>
+    </p>
+  )
+}
+
 function SecretInput({
   id,
+  label,
+  field,
   value,
   onChange,
   placeholder,
-  maskedHint = true,
   hint,
 }: {
   id: string
+  label: string
+  field?: SecretVisibilityField
   value: string
   onChange: (v: string) => void
   placeholder?: string
-  maskedHint?: boolean
   hint?: React.ReactNode
 }) {
-  const [revealed, setRevealed] = useState(false)
-  const isMasked = shouldShowMaskedHint(value)
+  // QQBot / AI / TTS 等敏感输入默认隐藏态（type="password"），点击右侧小眼睛切换
+  const [revealed, setRevealed] = useState(
+    field ? DEFAULT_SECRET_VISIBILITY[field] : false,
+  )
+  const toggleLabel = field
+    ? getSecretToggleLabel(field, revealed)
+    : getVisibilityToggleLabel(label, revealed)
 
   return (
     <div className="space-y-1.5">
       <div className="relative">
         <Input
           id={id}
-          type={revealed ? 'text' : 'password'}
+          type={getCredentialInputType(revealed)}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           autoComplete="off"
+          spellCheck={false}
           className="w-full pr-11 font-mono"
         />
         <button
           type="button"
-          aria-label={revealed ? '隐藏密钥' : '显示密钥'}
-          title={revealed ? '隐藏' : '显示'}
-          onClick={() => setRevealed((v) => !v)}
-          className="absolute right-2.5 top-1/2 z-10 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded-full text-muted transition-colors hover:bg-default hover:text-foreground"
+          aria-label={toggleLabel}
+          aria-pressed={revealed}
+          title={toggleLabel}
+          onClick={() => setRevealed((prev) => toggleCredentialReveal(prev))}
+          className="absolute right-2.5 top-1/2 z-10 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded-full text-muted outline-none transition-colors hover:bg-default hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
           {revealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
         </button>
       </div>
-
-      {maskedHint && (
-        <p className="flex items-start gap-1.5 text-xs leading-5 text-muted">
-          <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success" />
-          <span>
-            {isMasked
-              ? '已脱敏显示：保持当前掩码或留空保存，均不会覆盖服务端真实密钥；如需更换请直接输入新密钥。'
-              : '密钥默认以密文显示，点击右侧眼睛可临时查看；如需更换请直接输入新值。'}
-          </span>
-        </p>
-      )}
       {hint}
     </div>
   )
@@ -305,6 +327,10 @@ export default function SettingsPage() {
 
   const updateAi = (patch: Partial<NonNullable<Config['ai']>>) => {
     setConfig((prev) => (prev ? { ...prev, ai: { ...EMPTY_AI, ...(prev.ai ?? {}), ...patch } } : prev))
+  }
+
+  const updateTts = (patch: Partial<Config['tts']>) => {
+    setConfig((prev) => (prev ? { ...prev, tts: { ...EMPTY_TTS, ...(prev.tts ?? {}), ...patch } } : prev))
   }
 
   const updateCommands = (patch: Partial<NonNullable<Config['commands']>>) => {
@@ -490,30 +516,19 @@ export default function SettingsPage() {
   const activeChannel: 'qqbot' | 'napcat' = channelState?.active
     ?? (switcherEnabled && config.channel?.active === 'napcat' ? 'napcat' : 'qqbot')
   const ai = config.ai ?? EMPTY_AI
+  const tts = config.tts ?? EMPTY_TTS
   const commands = config.commands ?? EMPTY_COMMANDS
   const commandDefinitions = commands.definitions ?? []
-  const clientSecretMasked = isMaskedSecretPlaceholder(config.qqbot?.clientSecret)
 
   return (
     <div className="space-y-5 animate-fade-in">
       {/* 页头 */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p className="text-xs font-medium uppercase tracking-[0.18em] text-muted">Workspace</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">系统设置</h1>
-          <p className="mt-1 text-sm text-muted">
-            通道凭证、AI 聊天、语音回复、命令与日志策略 · 保存后由既有后端触发热重载
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Chip color={activeChannel === 'qqbot' ? 'success' : 'warning'} size="md" variant="soft">
-            <Radio className="size-3.5" />
-            当前通道：{activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat'}
-          </Chip>
-          <Chip color={switcherEnabled ? 'warning' : 'default'} size="md" variant="soft">
-            {switcherEnabled ? '通道切换器已开启' : '通道切换器未开启'}
-          </Chip>
-        </div>
+      <div>
+        <p className="text-xs font-medium uppercase tracking-[0.18em] text-muted">Workspace</p>
+        <h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">系统设置</h1>
+        <p className="mt-1 text-sm text-muted">
+          通道凭证、AI 聊天、语音回复、命令与日志策略 · 保存后由既有后端触发热重载
+        </p>
       </div>
 
       {notice && (
@@ -525,103 +540,99 @@ export default function SettingsPage() {
         </Alert>
       )}
 
-      {/* 消息通道 */}
+      {/* 消息通道 / QQ 官方机器人配置（置顶第一屏） */}
       <SectionCard
         icon={Radio}
         title="消息通道"
-        description="当前机器人消息接入通道；switcherEnabled 只允许在配置文件中修改"
+        description="QQ 官方机器人配置与通道状态；switcherEnabled 只允许在配置文件中修改"
         tone="bg-accent-soft text-accent-soft-foreground"
       >
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Chip
-            color={activeChannel === 'qqbot' ? 'success' : 'warning'}
-            size="md"
-            variant="soft"
-          >
-            {activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat（高风险）'}
-          </Chip>
-          {channelState && (
-            <span className="text-xs text-muted">
-              {activeChannel === 'qqbot'
-                ? `连接状态：${channelState.qqbotStatus}${channelState.qqbotConfigured ? '' : '（未配置 AppID/ClientSecret）'}`
-                : `连接状态：${channelState.napcatStatus}`}
-            </span>
-          )}
-        </div>
-
-        {switcherEnabled ? (
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap gap-2.5">
-              <Button
-                variant={activeChannel === 'qqbot' ? 'primary' : 'secondary'}
-                onPress={() => { void handleSwitchChannel('qqbot') }}
-                isDisabled={switching || activeChannel === 'qqbot'}
-              >
-                QQ 官方机器人
-              </Button>
-              <Button
-                variant={activeChannel === 'napcat' ? 'danger' : 'danger-soft'}
-                onPress={() => { void handleSwitchChannel('napcat') }}
-                isDisabled={switching || activeChannel === 'napcat'}
-              >
-                NapCat（高风险）
-              </Button>
-            </div>
-            <Alert status="warning">
-              <Alert.Indicator />
-              <Alert.Content>
-                <Alert.Description>
-                  NapCat 属于非合规接入通道，存在账号风控风险，仅作为临时备选路线。
-                </Alert.Description>
-              </Alert.Content>
-            </Alert>
-          </div>
-        ) : (
-          <div className="flex items-start gap-2 rounded-2xl border border-border/60 bg-default/40 px-4 py-3 text-xs leading-5 text-muted">
-            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-success" />
-            <span>
-              通道切换未启用（如需切换，请在配置文件中将 <code className="font-mono">channel.switcherEnabled</code> 设为 true）。
-              当前固定使用 QQ 官方机器人单聊模式，旧 NapCat WebSocket 区域已折叠隐藏。
-            </span>
-          </div>
-        )}
-
-        <div className="grid gap-4 border-t border-border/50 pt-4 md:grid-cols-2">
-          <Field label="QQ 机器人 AppID" htmlFor="cfg-qqbot-appid">
-            <Input
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field label={SECRET_FIELD_LABELS.qqbotAppId} htmlFor="cfg-qqbot-appid">
+            <SecretInput
               id="cfg-qqbot-appid"
-              type="text"
-              value={config.qqbot?.appId || ''}
-              onChange={(e) => setConfig({
+              field="qqbotAppId"
+              label={SECRET_FIELD_LABELS.qqbotAppId}
+              value={config.qqbot?.appId ?? ''}
+              onChange={(v) => setConfig({
                 ...config,
-                qqbot: { appId: e.target.value, clientSecret: config.qqbot?.clientSecret || '' },
+                qqbot: { appId: v, clientSecret: config.qqbot?.clientSecret ?? '' },
               })}
               placeholder="AppID"
-              className="w-full font-mono"
             />
           </Field>
 
-          <Field
-            label={
-              <span className="inline-flex items-center gap-2">
-                QQ 机器人 ClientSecret
-                {clientSecretMasked && (
-                  <Chip color="success" size="sm" variant="soft">已脱敏</Chip>
-                )}
-              </span>
-            }
-            htmlFor="cfg-qqbot-secret"
-          >
+          <Field label={SECRET_FIELD_LABELS.qqbotClientSecret} htmlFor="cfg-qqbot-secret">
             <SecretInput
               id="cfg-qqbot-secret"
-              value={config.qqbot?.clientSecret || ''}
+              field="qqbotClientSecret"
+              label={SECRET_FIELD_LABELS.qqbotClientSecret}
+              value={config.qqbot?.clientSecret ?? ''}
               onChange={(v) => setConfig({
                 ...config,
-                qqbot: { appId: config.qqbot?.appId || '', clientSecret: v },
+                qqbot: { appId: config.qqbot?.appId ?? '', clientSecret: v },
               })}
               placeholder="ClientSecret"
             />
           </Field>
+        </div>
+
+        <SecretHint>AppID 与 ClientSecret 默认隐藏显示，点击右侧眼睛图标可查看或核对真实配置。</SecretHint>
+
+        <div className="space-y-3 border-t border-border/50 pt-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Chip
+              color={activeChannel === 'qqbot' ? 'success' : 'warning'}
+              size="md"
+              variant="soft"
+            >
+              {activeChannel === 'qqbot' ? 'QQ 官方机器人' : 'NapCat（高风险）'}
+            </Chip>
+            {channelState && (
+              <span className="text-xs text-muted">
+                {activeChannel === 'qqbot'
+                  ? `连接状态：${channelState.qqbotStatus}${channelState.qqbotConfigured ? '' : '（未配置 AppID/ClientSecret）'}`
+                  : `连接状态：${channelState.napcatStatus}`}
+              </span>
+            )}
+          </div>
+
+          {switcherEnabled ? (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap gap-2.5">
+                <Button
+                  variant={activeChannel === 'qqbot' ? 'primary' : 'secondary'}
+                  onPress={() => { void handleSwitchChannel('qqbot') }}
+                  isDisabled={switching || activeChannel === 'qqbot'}
+                >
+                  QQ 官方机器人
+                </Button>
+                <Button
+                  variant={activeChannel === 'napcat' ? 'danger' : 'danger-soft'}
+                  onPress={() => { void handleSwitchChannel('napcat') }}
+                  isDisabled={switching || activeChannel === 'napcat'}
+                >
+                  NapCat（高风险）
+                </Button>
+              </div>
+              <Alert status="warning">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description>
+                    NapCat 属于非合规接入通道，存在账号风控风险，仅作为临时备选路线。
+                  </Alert.Description>
+                </Alert.Content>
+              </Alert>
+            </div>
+          ) : (
+            <div className="flex items-start gap-2 rounded-2xl border border-border/60 bg-default/40 px-4 py-3 text-xs leading-5 text-muted">
+              <ShieldCheck className="mt-0.5 size-4 shrink-0 text-success" />
+              <span>
+                通道切换未启用（如需切换，请在配置文件中将 <code className="font-mono">channel.switcherEnabled</code> 设为 true）。
+                当前固定使用 QQ 官方机器人单聊模式，旧 NapCat WebSocket 区域已折叠隐藏。
+              </span>
+            </div>
+          )}
         </div>
       </SectionCard>
 
@@ -667,13 +678,13 @@ export default function SettingsPage() {
           <Field label="WS Token" htmlFor="cfg-ws-token">
             <SecretInput
               id="cfg-ws-token"
+              label="WS Token"
               value={config.ws.token}
               onChange={(v) => setConfig({ ...config, ws: { ...config.ws, token: v } })}
               placeholder="access_token"
-              maskedHint={false}
               hint={
                 <p className="text-xs text-muted">
-                  服务端会对掩码值做保底不覆盖处理；如需更换请直接输入新 Token。
+                  Token 默认隐藏显示，点击右侧眼睛图标可查看；如需更换请直接输入新 Token。
                 </p>
               }
             />
@@ -743,7 +754,7 @@ export default function SettingsPage() {
         >
           <TextArea
             id="cfg-ai-system-prompt"
-            value={ai.systemPrompt || ''}
+            value={ai.systemPrompt ?? ''}
             onChange={(e) => updateAi({ systemPrompt: e.target.value })}
             placeholder="你是一个友好、有帮助的 AI 助手。请用中文回复。"
             rows={4}
@@ -755,19 +766,22 @@ export default function SettingsPage() {
           <Input
             id="cfg-ai-base-url"
             type="text"
-            value={ai.baseUrl || ''}
+            value={ai.baseUrl ?? ''}
             onChange={(e) => updateAi({ baseUrl: e.target.value })}
             placeholder="https://api.openai.com/v1"
             className="w-full font-mono"
           />
         </Field>
 
-        <Field label="API Key" htmlFor="cfg-ai-api-key">
+        <Field label={SECRET_FIELD_LABELS.aiApiKey} htmlFor="cfg-ai-api-key">
           <SecretInput
             id="cfg-ai-api-key"
-            value={ai.apiKey || ''}
+            field="aiApiKey"
+            label={SECRET_FIELD_LABELS.aiApiKey}
+            value={ai.apiKey ?? ''}
             onChange={(v) => updateAi({ apiKey: v })}
             placeholder="sk-..."
+            hint={<SecretHint>AI API Key 默认隐藏显示，点击右侧眼睛图标可查看或核对真实配置。</SecretHint>}
           />
         </Field>
 
@@ -776,7 +790,7 @@ export default function SettingsPage() {
             <Input
               id="cfg-ai-model"
               type="text"
-              value={ai.model || ''}
+              value={ai.model ?? ''}
               onChange={(e) => updateAi({ model: e.target.value })}
               placeholder="gpt-4o"
               className="w-full"
@@ -786,7 +800,7 @@ export default function SettingsPage() {
             <Input
               id="cfg-ai-max-tokens"
               type="number"
-              value={String(ai.maxTokens || 2048)}
+              value={String(ai.maxTokens ?? 2048)}
               onChange={(e) => updateAi({ maxTokens: parseInt(e.target.value) || 2048 })}
               className="w-full"
             />
@@ -801,8 +815,11 @@ export default function SettingsPage() {
               step="0.1"
               min={0}
               max={2}
-              value={String(ai.temperature || 0.7)}
-              onChange={(e) => updateAi({ temperature: parseFloat(e.target.value) || 0.7 })}
+              value={String(ai.temperature ?? 0.7)}
+              onChange={(e) => {
+                const parsed = Number.parseFloat(e.target.value)
+                updateAi({ temperature: Number.isFinite(parsed) ? parsed : 0.7 })
+              }}
               className="w-full"
             />
           </Field>
@@ -812,7 +829,7 @@ export default function SettingsPage() {
               type="number"
               min={1}
               max={50}
-              value={String(ai.maxContextRounds || 10)}
+              value={String(ai.maxContextRounds ?? 10)}
               onChange={(e) => updateAi({ maxContextRounds: parseInt(e.target.value) || 10 })}
               className="w-full"
             />
@@ -821,7 +838,7 @@ export default function SettingsPage() {
 
         <Field label="默认回复方式">
           <OptionPills
-            value={ai.defaultReplyType}
+            value={ai.defaultReplyType ?? 'text'}
             onChange={(value) => updateAi({ defaultReplyType: value })}
             options={[
               { value: 'text', label: '文本' },
@@ -856,12 +873,12 @@ export default function SettingsPage() {
         </div>
       </SectionCard>
 
-      <div className="grid gap-5 xl:grid-cols-2">
+      <div className="grid items-start gap-5 xl:grid-cols-2">
         {/* 语音回复 */}
         <SectionCard
           icon={Volume2}
-          title="语音回复"
-          description="收到私聊消息时的回复方式"
+          title="语音回复与 TTS"
+          description="回复模式与 TTS 语音合成模型配置"
           tone="bg-success-soft text-success-soft-foreground"
         >
           <Switch
@@ -897,9 +914,92 @@ export default function SettingsPage() {
             <p className="text-xs text-warning">用户自定义已开启，全局回复模式设置已禁用</p>
           )}
 
-          <p className="text-xs text-muted">
-            音色：{config.tts?.voice || '茉莉'} · 风格：{config.tts?.style || '温柔'}
-          </p>
+          <div className="space-y-4 border-t border-border/50 pt-4">
+            <Switch
+              isSelected={tts.enabled}
+              onChange={(isSelected) => updateTts({ enabled: isSelected })}
+            >
+              <Switch.Content>
+                <Switch.Control>
+                  <Switch.Thumb />
+                </Switch.Control>
+                <div>
+                  <span className="text-sm font-medium text-foreground">启用 TTS 语音合成</span>
+                  <p className="text-xs text-muted">开启后语音回复将调用当前 TTS 模型配置</p>
+                </div>
+              </Switch.Content>
+            </Switch>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field label="TTS API 地址" htmlFor="cfg-tts-api-url">
+                <Input
+                  id="cfg-tts-api-url"
+                  type="text"
+                  value={tts.apiUrl ?? ''}
+                  onChange={(e) => updateTts({ apiUrl: e.target.value })}
+                  placeholder="https://api.example.com/v1/chat/completions"
+                  className="w-full font-mono"
+                />
+              </Field>
+              <Field label={SECRET_FIELD_LABELS.ttsApiKey} htmlFor="cfg-tts-api-key">
+                <SecretInput
+                  id="cfg-tts-api-key"
+                  field="ttsApiKey"
+                  label={SECRET_FIELD_LABELS.ttsApiKey}
+                  value={tts.apiKey ?? ''}
+                  onChange={(v) => updateTts({ apiKey: v })}
+                  placeholder="TTS API Key"
+                  hint={<SecretHint>TTS API Key 默认隐藏显示，点击右侧眼睛图标可查看或核对真实配置。</SecretHint>}
+                />
+              </Field>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field label="TTS 模型" htmlFor="cfg-tts-model">
+                <Input
+                  id="cfg-tts-model"
+                  type="text"
+                  value={tts.model ?? ''}
+                  onChange={(e) => updateTts({ model: e.target.value })}
+                  placeholder="模型 ID"
+                  className="w-full"
+                />
+              </Field>
+              <Field label="TTS 音色" htmlFor="cfg-tts-voice">
+                <Input
+                  id="cfg-tts-voice"
+                  type="text"
+                  value={tts.voice ?? ''}
+                  onChange={(e) => updateTts({ voice: e.target.value })}
+                  placeholder="音色名称"
+                  className="w-full"
+                />
+              </Field>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field label="TTS 风格" htmlFor="cfg-tts-style">
+                <Input
+                  id="cfg-tts-style"
+                  type="text"
+                  value={tts.style ?? ''}
+                  onChange={(e) => updateTts({ style: e.target.value })}
+                  placeholder="风格标签"
+                  className="w-full"
+                />
+              </Field>
+              <Field label="TTS 音频格式" htmlFor="cfg-tts-format" hint="支持 wav 或 mp3">
+                <Input
+                  id="cfg-tts-format"
+                  type="text"
+                  value={tts.format ?? ''}
+                  onChange={(e) => updateTts({ format: e.target.value })}
+                  placeholder="wav"
+                  className="w-full font-mono"
+                />
+              </Field>
+            </div>
+          </div>
         </SectionCard>
 
         {/* 好友请求 */}
@@ -1010,10 +1110,10 @@ export default function SettingsPage() {
           <Field label="登录 Token" htmlFor="cfg-auth-token" hint="修改后需要重新登录">
             <SecretInput
               id="cfg-auth-token"
+              label="登录 Token"
               value={config.auth.token}
               onChange={(v) => setConfig({ ...config, auth: { ...config.auth, token: v } })}
               placeholder="登录凭证"
-              maskedHint={false}
             />
           </Field>
         </SectionCard>

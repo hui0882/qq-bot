@@ -7,7 +7,8 @@ export async function GET() {
   if (!(await validateAuth())) {
     return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 })
   }
-  return NextResponse.json({ success: true, data: configManager.getMaskedConfig() })
+  // 设置页仅管理员鉴权后可见；按老大拍板直接返回真实配置，由前端默认隐藏 + 小眼睛切换查看
+  return NextResponse.json({ success: true, data: configManager.getConfig() })
 }
 
 export async function POST(request: NextRequest) {
@@ -40,7 +41,7 @@ export async function POST(request: NextRequest) {
     if (body.qqbot) {
       const qqbot = body.qqbot as Record<string, unknown>
       const qqbotClean: Record<string, unknown> = { ...qqbot }
-      // clientSecret 为掩码或未提供时不覆盖已有值
+      // clientSecret 为意外掩码占位符或未提供时不覆盖已有值；空字符串允许清空，明文正常更新
       if (qqbot.clientSecret === undefined || isMaskedSecretValue(qqbot.clientSecret)) {
         delete qqbotClean.clientSecret
       }
