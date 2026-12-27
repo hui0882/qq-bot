@@ -10,16 +10,9 @@
 
 import { describe, it, expect, beforeEach, afterAll } from 'vitest'
 import Database from 'better-sqlite3'
-import { join } from 'path'
-import { existsSync, mkdirSync } from 'fs'
-
-// 使用测试数据库
-const TEST_DB_DIR = join(process.cwd(), 'data')
-const TEST_DB_PATH = join(TEST_DB_DIR, 'napcat.db')
-
-// 创建测试数据库连接
+// 使用纯内存测试数据库（隔离，不读写仓库 data/）
 function getTestDb(): Database.Database {
-  const db = new Database(TEST_DB_PATH)
+  const db = new Database(':memory:')
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
   return db

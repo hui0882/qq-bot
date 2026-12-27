@@ -11,6 +11,13 @@ import type { MemoryMessage, MemoryProfile, MemorySummary } from './store'
 
 // ============ 类型定义 ============
 
+export const DEFAULT_MEMORY_CACHE_MAX_ENTRIES = 200
+
+export interface MemoryCacheOptions {
+  ttlMinutes?: number
+  maxEntries?: number
+}
+
 export interface CachedContext {
   recentMessages: MemoryMessage[]
   profiles: MemoryProfile[]
@@ -28,10 +35,17 @@ interface CacheEntry {
 export class MemoryCache {
   private cache = new Map<string, CacheEntry>()
   private ttl: number         // 缓存 TTL (毫秒)
+  private readonly maxEntries: number
   private cleanupTimer: NodeJS.Timeout | null = null
 
-  constructor(ttlMinutes: number = 5) {
-    this.ttl = ttlMinutes * 60 * 1000
+  constructor(ttlMinutesOrOptions: number | MemoryCacheOptions = 5, maxEntries = DEFAULT_MEMORY_CACHE_MAX_ENTRIES) {
+    if (typeof ttlMinutesOrOptions === 'number') {
+      this.ttl = Math.max(0, ttlMinutesOrOptions) * 60 * 1000
+      this.maxEntries = Math.max(1, Math.floor(maxEntries))
+    } else {
+      this.ttl = Math.max(0, ttlMinutesOrOptions.ttlMinutes ?? 5) * 60 * 1000
+      this.maxEntries = Math.max(1, Math.floor(ttlMinutesOrOptions.maxEntries ?? DEFAULT_MEMORY_CACHE_MAX_ENTRIES))
+    }
   }
 
   /**
@@ -73,6 +87,9 @@ export class MemoryCache {
       return null
     }
 
+    // Map 保持插入顺序：命中后移动到队尾，实现简单 LRU
+    this.cache.delete(userId)
+    this.cache.set(userId, entry)
     return entry.data
   }
 
@@ -80,10 +97,16 @@ export class MemoryCache {
    * 设置缓存
    */
   set(userId: string, data: CachedContext): void {
+    if (this.cache.has(userId)) this.cache.delete(userId)
     this.cache.set(userId, {
       data,
       expiresAt: Date.now() + this.ttl,
     })
+    while (this.cache.size > this.maxEntries) {
+      const oldest = this.cache.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.cache.delete(oldest)
+    }
   }
 
   /**
@@ -132,9 +155,10 @@ export class MemoryCache {
   /**
    * 获取缓存统计
    */
-  getStats(): { size: number; ttl: number } {
+  getStats(): { size: number; maxEntries: number; ttl: number } {
     return {
       size: this.cache.size,
+      maxEntries: this.maxEntries,
       ttl: this.ttl / 1000,
     }
   }

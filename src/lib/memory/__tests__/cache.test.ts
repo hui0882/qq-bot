@@ -156,6 +156,40 @@ describe('MemoryCache', () => {
     })
   })
 
+  describe('有界 LRU 淘汰', () => {
+    it('超过 maxEntries 时淘汰最久未访问条目，get 会刷新热度', () => {
+      const lru = new MemoryCache({ ttlMinutes: 5, maxEntries: 2 })
+      const data = { recentMessages: [], profiles: [], summary: null, timestamp: Date.now() }
+      try {
+        lru.set('a', data)
+        lru.set('b', data)
+        expect(lru.get('a')).not.toBeNull()
+
+        lru.set('c', data)
+
+        expect(lru.get('b')).toBeNull()
+        expect(lru.get('a')).not.toBeNull()
+        expect(lru.get('c')).not.toBeNull()
+        expect(lru.getStats()).toMatchObject({ size: 2, maxEntries: 2 })
+      } finally {
+        lru.stop()
+      }
+    })
+
+    it('更新已有键不会额外占用容量，默认 maxEntries=200', () => {
+      const lru = new MemoryCache(5)
+      const data = { recentMessages: [], profiles: [], summary: null, timestamp: Date.now() }
+      try {
+        lru.set('a', data)
+        lru.set('a', { ...data, timestamp: 1 })
+        expect(lru.getStats().maxEntries).toBe(200)
+        expect(lru.getStats().size).toBe(1)
+      } finally {
+        lru.stop()
+      }
+    })
+  })
+
   describe('统计信息', () => {
     it('应该返回正确的统计信息', () => {
       cache.set('user1', { recentMessages: [], profiles: [], summary: null, timestamp: Date.now() })

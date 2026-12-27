@@ -1,5 +1,19 @@
 // src/lib/ai/types.ts
 
+/** LLM token 使用量；缓存命中字段兼容 OpenAI 与 DeepSeek 响应 */
+export interface LLMUsage {
+  prompt: number
+  completion: number
+  /** 命中前缀缓存的 prompt token 数（由 OpenAI details.cached_tokens 或 DeepSeek hit 归一化） */
+  cachedTokens?: number
+  /** cachedTokens 的下划线别名，便于日志/API 对齐 */
+  cached_tokens?: number
+  /** DeepSeek prompt_cache_hit_tokens */
+  cacheHitTokens?: number
+  /** DeepSeek prompt_cache_miss_tokens */
+  cacheMissTokens?: number
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
@@ -55,10 +69,7 @@ export interface LLMRequest {
 
 export interface LLMResponse {
   content: string
-  usage?: {
-    prompt: number
-    completion: number
-  }
+  usage?: LLMUsage
   finishReason?: string
   error?: string
   /** 限流标记：重试耗尽时最后一次错误为 HTTP 429 时为 true，调用方据此展示友好文案 */

@@ -14,6 +14,7 @@ import { existsSync, mkdirSync } from 'fs'
 // 数据库文件路径
 const DB_DIR = join(process.cwd(), 'data')
 const DB_PATH = join(DB_DIR, 'napcat.db')
+const IS_TEST_RUNTIME = Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test'
 
 // 单例模式
 const globalForDb = globalThis as unknown as { __db?: Database.Database }
@@ -23,17 +24,23 @@ const globalForDb = globalThis as unknown as { __db?: Database.Database }
  */
 function getDb(): Database.Database {
   if (!globalForDb.__db) {
-    // 确保 data 目录存在
-    if (!existsSync(DB_DIR)) {
-      mkdirSync(DB_DIR, { recursive: true })
-    }
+    let db: Database.Database
+    if (IS_TEST_RUNTIME) {
+      // 测试环境绝不在仓库 data/ 下创建或修改真实 SQLite 文件
+      db = new Database(':memory:')
+    } else {
+      // 确保 data 目录存在
+      if (!existsSync(DB_DIR)) {
+        mkdirSync(DB_DIR, { recursive: true })
+      }
 
-    // 创建数据库连接
-    const db = new Database(DB_PATH, {
-      // SQL 执行日志开关：默认关闭（dev 模式全量打印会刷屏，配合 MemoryWorker 等
-      // 周期查询时尤其严重）。需要排查 SQL 时显式设置环境变量 SQL_VERBOSE=1 开启。
-      verbose: process.env.SQL_VERBOSE === '1' ? console.log : undefined,
-    })
+      // 创建数据库连接
+      db = new Database(DB_PATH, {
+        // SQL 执行日志开关：默认关闭（dev 模式全量打印会刷屏，配合 MemoryWorker 等
+        // 周期查询时尤其严重）。需要排查 SQL 时显式设置环境变量 SQL_VERBOSE=1 开启。
+        verbose: process.env.SQL_VERBOSE === '1' ? console.log : undefined,
+      })
+    }
 
     // 配置数据库参数
     db.pragma('journal_mode = WAL')      // WAL 模式，并发读性能更好
@@ -274,6 +281,8 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_logs_type ON logs(type);
     CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
     CREATE INDEX IF NOT EXISTS idx_memory_messages_user ON memory_messages(user_id, processed);
+    CREATE INDEX IF NOT EXISTS idx_memory_messages_user_created ON memory_messages(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_memory_messages_processed ON memory_messages(processed);
     CREATE INDEX IF NOT EXISTS idx_memory_messages_created ON memory_messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_memory_profiles_user ON memory_profiles(user_id);
     CREATE INDEX IF NOT EXISTS idx_memory_entries_user ON memory_entries(user_id, memory_type);

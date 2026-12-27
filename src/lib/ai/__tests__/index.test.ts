@@ -27,6 +27,7 @@ const {
   mockLogAI,
   mockBuildContext,
   mockSaveConversation,
+  mockEnsureMarkdownMemory,
 } = vi.hoisted(() => ({
   mockCallLLM: vi.fn(),
   mockGetUserAIConfig: vi.fn(),
@@ -37,11 +38,15 @@ const {
   mockLogAI: vi.fn(),
   mockBuildContext: vi.fn(),
   mockSaveConversation: vi.fn(),
+  mockEnsureMarkdownMemory: vi.fn(),
 }))
 
 vi.mock('../llm-client', () => ({ callLLM: mockCallLLM }))
 vi.mock('@/lib/db/queries/ai', () => ({ getUserAIConfig: mockGetUserAIConfig }))
-vi.mock('../prompt', () => ({ buildSystemPrompt: mockBuildSystemPrompt }))
+vi.mock('../prompt', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../prompt')>()
+  return { ...actual, buildSystemPrompt: mockBuildSystemPrompt }
+})
 vi.mock('../tools', () => ({
   // 提供一个非空工具定义，便于断言多步循环中每轮回传都绑定同一份工具定义
   PROMPT_TOOLS: [{
@@ -70,6 +75,7 @@ vi.mock('@/lib/memory', () => ({
   memoryManager: {
     buildContext: mockBuildContext,
     saveConversation: mockSaveConversation,
+    ensureMarkdownMemory: mockEnsureMarkdownMemory,
     clearAll: vi.fn(),
     clearConversation: vi.fn(),
     getStats: vi.fn(),
@@ -121,6 +127,7 @@ describe('processAIMessage 工具调用日志', () => {
       conversationSummary: '',
       recentMessages: [],
       relatedMemories: [],
+      coreMemoryIndex: '',
     })
   })
 
@@ -253,6 +260,7 @@ describe('processAIMessage 文本工具调用恢复', () => {
       conversationSummary: '',
       recentMessages: [],
       relatedMemories: [],
+      coreMemoryIndex: '',
     })
   })
 
@@ -433,6 +441,7 @@ describe('processAIMessage 多步工具循环与空回复兜底', () => {
       conversationSummary: '',
       recentMessages: [],
       relatedMemories: [],
+      coreMemoryIndex: '',
     })
   })
 
@@ -631,5 +640,132 @@ describe('processAIMessage 多步工具循环与空回复兜底', () => {
     expect(mockCallLLM).toHaveBeenCalledTimes(2)
     expect(response.content).toBe('最终回复内容')
     expect(response.usage).toEqual({ prompt: 15, completion: 8 })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Prompt Cache 前缀稳定性、时间戳后置与 maxContextRounds
+// ---------------------------------------------------------------------------
+
+describe('processAIMessage Prompt Cache 稳定性', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mockGetUserAIConfig.mockReturnValue(undefined)
+    mockBuildSystemPrompt.mockReturnValue({ role: 'system', content: '静态系统提示词' })
+    mockBuildContext.mockReturnValue({
+      userProfiles: { career: '后端开发' },
+      conversationSummary: '',
+      recentMessages: [
+        { role: 'user', content: '[12-26 20:00] 昨天的问题' },
+        { role: 'assistant', content: '[12-26 20:01] 昨天的回答' },
+      ],
+      relatedMemories: ['每轮动态召回的记忆不应进入 system'],
+      coreMemoryIndex: '# 核心记忆索引\n\n- [2026-12-27][preference] 喜欢简洁直接的中文回复',
+    })
+  })
+
+  it('两轮不同时间请求共享字节级一致的 system 前缀，当前时间仅在最新 user 消息', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-27T01:02:33Z')) // 上海 09:02
+      mockCallLLM.mockImplementation(async () => ({ content: '收到' }))
+      await processAIMessage(42, '第一轮', 'text', { ...globalConfig, maxContextRounds: 7 })
+
+      vi.setSystemTime(new Date('2026-12-27T01:03:44Z')) // 上海 09:03
+      await processAIMessage(42, '第二轮', 'text', { ...globalConfig, maxContextRounds: 7 })
+
+      expect(mockCallLLM).toHaveBeenCalledTimes(2)
+      const firstRequest = mockCallLLM.mock.calls[0][0] as { messages: Array<{ role: string; content: string }> }
+      const secondRequest = mockCallLLM.mock.calls[1][0] as { messages: Array<{ role: string; content: string }> }
+
+      const firstSystem = firstRequest.messages[0]
+      const secondSystem = secondRequest.messages[0]
+      expect(firstSystem.role).toBe('system')
+      expect(secondSystem.role).toBe('system')
+      expect(firstSystem.content).toBe(secondSystem.content)
+      expect(firstRequest.messages.filter(m => m.role === 'system')).toHaveLength(1)
+
+      // 静态规则与核心索引位于首条 system，核心索引在最末尾
+      expect(firstSystem.content).toContain('[CRON_SYSTEM_PROMPT_MOCK]')
+      expect(firstSystem.content).toContain('memory_search')
+      expect(firstSystem.content).toContain('memory_read_topic')
+      expect(firstSystem.content).toContain('memory_save')
+      expect(firstSystem.content).toContain('memory_forget')
+      expect(firstSystem.content.endsWith(
+        '# 核心记忆索引\n\n- [2026-12-27][preference] 喜欢简洁直接的中文回复',
+      )).toBe(true)
+
+      // 动态 relatedMemories 与动态时间均不得进入 system
+      expect(firstSystem.content).not.toContain('每轮动态召回的记忆')
+      expect(firstSystem.content).not.toContain('[系统时间')
+      expect(firstSystem.content).not.toContain('[当前时间: 2026-')
+      expect(firstSystem.content).not.toContain('09:02')
+      expect(secondSystem.content).not.toContain('09:03')
+
+      // 当前时间只附在最新一条 user 消息
+      const firstLatestUser = firstRequest.messages[firstRequest.messages.length - 1]
+      const secondLatestUser = secondRequest.messages[secondRequest.messages.length - 1]
+      expect(firstLatestUser).toEqual({
+        role: 'user',
+        content: '[当前时间: 2026-12-27 09:02 (Asia/Shanghai)]\n第一轮',
+      })
+      expect(secondLatestUser).toEqual({
+        role: 'user',
+        content: '[当前时间: 2026-12-27 09:03 (Asia/Shanghai)]\n第二轮',
+      })
+      // 旧历史保持原样（已有 [MM-DD HH:mm] 前缀，不追加当前时间）
+      expect(firstRequest.messages[1].content).toBe('[12-26 20:00] 昨天的问题')
+      expect(secondRequest.messages[1].content).toBe('[12-26 20:00] 昨天的问题')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('主链路把配置的 maxContextRounds 传给 MemoryManager，不再写死 3', async () => {
+    mockCallLLM.mockResolvedValue({ content: '收到' })
+
+    await processAIMessage(42, '测试', 'text', { ...globalConfig, maxContextRounds: 12 })
+
+    expect(mockEnsureMarkdownMemory).toHaveBeenCalledWith('42')
+    expect(mockBuildContext).toHaveBeenCalledWith('42', undefined, 12)
+    expect(mockSaveConversation).toHaveBeenCalledWith('42', '测试', '收到')
+  })
+
+  it('多轮工具调用 usage 累加时保留并累加 cached_tokens 观测字段', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({
+        ...toolCallResponse(),
+        usage: {
+          prompt: 100,
+          completion: 5,
+          cachedTokens: 60,
+          cached_tokens: 60,
+          cacheHitTokens: 60,
+          cacheMissTokens: 40,
+        },
+      })
+      .mockResolvedValueOnce({
+        content: '最终回复',
+        usage: {
+          prompt: 120,
+          completion: 10,
+          cachedTokens: 90,
+          cached_tokens: 90,
+          cacheHitTokens: 90,
+          cacheMissTokens: 30,
+        },
+      })
+    mockExecuteToolCall.mockResolvedValue({ success: true, message: 'ok' })
+
+    const response = await processAIMessage(42, '查一下', 'text', globalConfig)
+
+    expect(response.usage).toEqual({
+      prompt: 220,
+      completion: 15,
+      cachedTokens: 150,
+      cached_tokens: 150,
+      cacheHitTokens: 150,
+      cacheMissTokens: 70,
+    })
   })
 })

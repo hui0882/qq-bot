@@ -387,7 +387,14 @@ class Logger {
       context?: Array<{ role: string; content: string }>
       toolCall?: { tool: string; args?: Record<string, unknown>; success: boolean; message: string }
       toolCalls?: Array<{ id: string; name: string; arguments: string }>
-      usage?: { prompt: number; completion: number }
+      usage?: {
+        prompt: number
+        completion: number
+        cachedTokens?: number
+        cached_tokens?: number
+        cacheHitTokens?: number
+        cacheMissTokens?: number
+      }
       duration?: number
       error?: string
     }

@@ -252,3 +252,90 @@ describe('callLLM 统一重试 - 空响应', () => {
     expect(mockFetch).toHaveBeenCalledTimes(6)
   })
 })
+
+// ---------------------------------------------------------------------------
+// Prompt Cache usage 解析与结构化日志
+// ---------------------------------------------------------------------------
+
+describe('callLLM cached_tokens 解析与观测', () => {
+  it('解析 OpenAI usage.prompt_tokens_details.cached_tokens 并记录 llm.usage', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      choices: [{ message: { content: '缓存命中' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 42,
+        prompt_tokens_details: { cached_tokens: 768 },
+      },
+    }), { status: 200 }))
+
+    const result = await callWithTimers(baseRequest)
+
+    expect(result.error).toBeUndefined()
+    expect(result.usage).toEqual({
+      prompt: 1000,
+      completion: 42,
+      cachedTokens: 768,
+      cached_tokens: 768,
+      cacheHitTokens: 768,
+      cacheMissTokens: 232,
+    })
+    expect(mockLogSystem).toHaveBeenCalledWith('llm.usage', {
+      model: 'test-model',
+      promptTokens: 1000,
+      completionTokens: 42,
+      cachedTokens: 768,
+      promptCacheHitTokens: 768,
+      promptCacheMissTokens: 232,
+      cacheHitRate: 0.768,
+    })
+  })
+
+  it('兼容 DeepSeek prompt_cache_hit_tokens / prompt_cache_miss_tokens', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      choices: [{ message: { content: 'DeepSeek 缓存命中' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: 800,
+        completion_tokens: 20,
+        prompt_cache_hit_tokens: 600,
+        prompt_cache_miss_tokens: 200,
+      },
+    }), { status: 200 }))
+
+    const result = await callWithTimers(baseRequest)
+
+    expect(result.usage).toEqual({
+      prompt: 800,
+      completion: 20,
+      cachedTokens: 600,
+      cached_tokens: 600,
+      cacheHitTokens: 600,
+      cacheMissTokens: 200,
+    })
+    expect(mockLogSystem).toHaveBeenCalledWith('llm.usage', expect.objectContaining({
+      cachedTokens: 600,
+      promptCacheHitTokens: 600,
+      promptCacheMissTokens: 200,
+      cacheHitRate: 0.75,
+    }))
+  })
+
+  it('只有 hit 字段时自动推导 miss，无缓存字段时保持旧 usage 结构', async () => {
+    mockFetch
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        choices: [{ message: { content: 'a' } }],
+        usage: { prompt_tokens: 500, completion_tokens: 5, prompt_cache_hit_tokens: 400 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        choices: [{ message: { content: 'b' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }), { status: 200 }))
+
+    const derived = await callWithTimers(baseRequest)
+    expect(derived.usage?.cacheMissTokens).toBe(100)
+
+    mockLogSystem.mockClear()
+    const legacy = await callWithTimers(baseRequest)
+    expect(legacy.usage).toEqual({ prompt: 10, completion: 5 })
+    expect(mockLogSystem).not.toHaveBeenCalled()
+  })
+})
