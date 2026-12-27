@@ -5,13 +5,14 @@ import { Suspense, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { Alert, Button, Card, Input, Spinner } from '@heroui/react'
 import { Bot, Lock, ShieldCheck, Sparkles } from 'lucide-react'
+import { normalizePostLoginPath } from '@/lib/auth/redirect'
 
 function LoginForm() {
   const [token, setToken] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const searchParams = useSearchParams()
-  const from = searchParams.get('from') || '/dashboard'
+  const from = normalizePostLoginPath(searchParams.get('from'))
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()

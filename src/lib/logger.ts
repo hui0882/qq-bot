@@ -1,5 +1,14 @@
 // src/lib/logger.ts
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs'
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readdirSync,
+} from 'fs'
 import { join } from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import type { LogEntry } from '@/types/napcat'
@@ -10,6 +19,135 @@ export type MessageEventListener = (entry: LogEntry) => void
 
 /** 启动时从日志文件加载的条数 */
 const LOAD_ON_STARTUP = 100
+
+/** 尾部逆序读取的固定块大小（64KB） */
+export const DEFAULT_LOG_READ_CHUNK_SIZE = 64 * 1024
+
+export interface ReadRecentJsonlOptions {
+  limit?: number
+  chunkSize?: number
+}
+
+export interface ReadRecentJsonlResult {
+  /** 最新日志在前，与文件写入顺序相反 */
+  entries: LogEntry[]
+  bytesRead: number
+  chunksRead: number
+  reachedStart: boolean
+}
+
+function parseLogLine(line: string): LogEntry | null {
+  const withoutCr = line.endsWith('\r') ? line.slice(0, -1) : line
+  if (!withoutCr.trim()) return null
+
+  const normalized = withoutCr.charCodeAt(0) === 0xfeff ? withoutCr.slice(1) : withoutCr
+  try {
+    const parsed = JSON.parse(normalized) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+
+    const entry = parsed as LogEntry
+    // 跳过心跳和 WS received 日志（与 buffer 逻辑一致）
+    if (entry.action === 'heartbeat') return null
+    if (entry.type === 'system' && (entry.data as { message?: string })?.message === 'WS received') {
+      return null
+    }
+    return entry
+  } catch {
+    // 损坏的 JSON 行容错跳过
+    return null
+  }
+}
+
+/**
+ * 从 JSONL 文件末尾按固定块逆序读取，凑齐 limit 条有效日志后立即停止。
+ * 每次仅读取尾部块，跨块 UTF-8 字符与不完整首行会保留到下一块拼接完整后再解析。
+ */
+export function readRecentJsonlTail(
+  filePath: string,
+  options: ReadRecentJsonlOptions = {},
+): ReadRecentJsonlResult {
+  const requestedLimit = Math.floor(options.limit ?? LOAD_ON_STARTUP)
+  const limit = Math.max(0, requestedLimit)
+  const requestedChunkSize = Math.floor(options.chunkSize ?? DEFAULT_LOG_READ_CHUNK_SIZE)
+  const chunkSize = requestedChunkSize > 0 ? requestedChunkSize : DEFAULT_LOG_READ_CHUNK_SIZE
+
+  const entries: LogEntry[] = []
+  let bytesRead = 0
+  let chunksRead = 0
+  let reachedStart = false
+
+  if (limit === 0) {
+    return { entries, bytesRead, chunksRead, reachedStart }
+  }
+
+  const fd = openSync(filePath, 'r')
+  try {
+    const fileSize = fstatSync(fd).size
+    let position = fileSize
+    let pendingPrefix = Buffer.alloc(0)
+    reachedStart = fileSize === 0
+
+    while (position > 0 && entries.length < limit) {
+      const readLength = Math.min(chunkSize, position)
+      const chunkStart = position - readLength
+      const chunk = Buffer.allocUnsafe(readLength)
+
+      let filled = 0
+      while (filled < readLength) {
+        const bytesReadNow = readSync(fd, chunk, filled, readLength - filled, chunkStart + filled)
+        if (bytesReadNow <= 0) break
+        filled += bytesReadNow
+      }
+      if (filled < readLength) break
+
+      position = chunkStart
+      bytesRead += filled
+      chunksRead += 1
+
+      const reversedChunk = chunk.subarray(0, filled)
+      const combined = pendingPrefix.length > 0
+        ? Buffer.concat([reversedChunk, pendingPrefix])
+        : reversedChunk
+      const atFileStart = position === 0
+      let completeRegion: Buffer
+
+      if (atFileStart) {
+        reachedStart = true
+        completeRegion = combined
+        pendingPrefix = Buffer.alloc(0)
+      } else {
+        const firstNewline = combined.indexOf(0x0a)
+        if (firstNewline === -1) {
+          // 整块仍在同一行内，继续向前读取前一段字节
+          pendingPrefix = combined
+          continue
+        }
+        pendingPrefix = combined.subarray(0, firstNewline)
+        completeRegion = combined.subarray(firstNewline + 1)
+      }
+
+      if (completeRegion.length === 0) continue
+
+      const lines = completeRegion.toString('utf8').split('\n')
+      let reachedLimit = false
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const entry = parseLogLine(lines[i])
+        if (!entry) continue
+        entries.push(entry)
+        if (entries.length >= limit) {
+          reachedLimit = true
+          break
+        }
+      }
+
+      if (reachedLimit) break
+    }
+
+    return { entries, bytesRead, chunksRead, reachedStart }
+  } finally {
+    closeSync(fd)
+  }
+}
 
 class Logger {
   private buffer: LogEntry[] = []
@@ -46,30 +184,28 @@ class Logger {
 
       if (files.length === 0) return
 
-      const entries: LogEntry[] = []
-      for (const file of files) {
-        if (entries.length >= LOAD_ON_STARTUP) break
-        const filePath = join(logDir, file)
-        const content = readFileSync(filePath, 'utf-8')
-        const lines = content.trim().split('\n').filter(l => l.length > 0)
+      const targetCount = Math.min(LOAD_ON_STARTUP, Math.max(0, this.maxEntries))
+      if (targetCount === 0) return
 
-        // 从文件末尾向前读取
-        for (let i = lines.length - 1; i >= 0 && entries.length < LOAD_ON_STARTUP; i--) {
-          try {
-            const entry = JSON.parse(lines[i]) as LogEntry
-            // 跳过心跳和 WS received 日志（与 buffer 逻辑一致）
-            if (entry.action === 'heartbeat') continue
-            if (entry.type === 'system' && (entry.data as { message?: string })?.message === 'WS received') continue
-            entries.push(entry)
-          } catch {
-            // 跳过解析失败的行
-          }
-        }
+      const entries: LogEntry[] = []
+      let totalBytesRead = 0
+      let totalChunksRead = 0
+      for (const file of files) {
+        const remaining = targetCount - entries.length
+        if (remaining <= 0) break
+        const filePath = join(logDir, file)
+        const result = readRecentJsonlTail(filePath, { limit: remaining })
+        entries.push(...result.entries)
+        totalBytesRead += result.bytesRead
+        totalChunksRead += result.chunksRead
       }
 
       // 按时间正序放入 buffer
       this.buffer = entries.reverse()
-      console.log(`[Logger] 已从日志文件加载 ${this.buffer.length} 条历史日志`)
+      this.trimBuffer()
+      console.log(
+        `[Logger] 已从日志文件尾部加载 ${this.buffer.length} 条历史日志（读取 ${totalBytesRead} 字节 / ${totalChunksRead} 块）`,
+      )
     } catch (err) {
       console.error('[Logger] 加载历史日志失败:', err)
     }

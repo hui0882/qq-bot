@@ -1,6 +1,7 @@
 // src/middleware.ts
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
+import { normalizePostLoginPath } from '@/lib/auth/redirect'
 
 const PUBLIC_PATHS = ['/login', '/api/auth', '/api/cron-engine', '/api/test']
 
@@ -21,7 +22,9 @@ export function middleware(request: NextRequest) {
   const token = request.cookies.get('napcat_token')?.value
   if (!token) {
     const loginUrl = new URL('/login', request.url)
-    loginUrl.searchParams.set('from', pathname)
+    if (pathname !== '/') {
+      loginUrl.searchParams.set('from', normalizePostLoginPath(pathname))
+    }
     return NextResponse.redirect(loginUrl)
   }
 
