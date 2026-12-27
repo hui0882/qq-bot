@@ -1,15 +1,15 @@
 /**
  * Memory Worker
  *
- * 异步记忆整理后台任务
+ * 异步记忆整理后台任务（Mem0 式 ADD / UPDATE / DELETE / NOOP）
  *
  * 流程：
  * 1. 定时扫描未处理消息
  * 2. 按用户分组，检查是否达到触发阈值
- * 3. 调用 Memory Agent (LLM) 提取画像、摘要、记忆
- * 4. 更新数据库
+ * 3. 调用 Memory Agent (LLM) 输出结构化操作与摘要
+ * 4. 仅在真实变更时写入 Markdown 记忆文件并刷新缓存
  *
- * 不阻塞主消息处理流程
+ * 全局并发上限 2，适配 2c2g 低配置并避免瞬时 429 峰值。
  */
 
 import { memoryManager } from './manager'
@@ -18,6 +18,7 @@ import { configManager } from '../config'
 import { getUserAIConfig } from '../db/queries/ai'
 import { logger } from '../logger'
 import type { MemoryMessage } from './store'
+import { markdownStore, type MemoryOperation } from './markdown-store'
 
 // ============ 配置 ============
 
@@ -30,40 +31,55 @@ const SCAN_INTERVAL = 2 * 60 * 1000  // 2 分钟
 /** 每次处理的最大消息数 */
 const MAX_MESSAGES_PER_BATCH = 30
 
+/** 全局整理并发上限（2c2g 资源与 429 保护） */
+export const MEMORY_WORKER_MAX_CONCURRENCY = 2
+
 // ============ Memory Agent Prompt ============
 
-const MEMORY_AGENT_PROMPT = `你是一个记忆管理助手。你的任务是分析用户的对话历史，提取重要信息。
+const MEMORY_AGENT_PROMPT = `你是一个记忆管理助手。你的任务是分析用户近期对话，将重要信息整理为 Mem0 风格操作。
 
-你需要输出一个 JSON 对象，包含以下字段：
-
+必须输出一个 JSON 对象，包含：
 {
-  "profile_update": [
-    {"key": "字段名", "value": "字段值"}
+  "operations": [
+    {
+      "op": "ADD | UPDATE | DELETE | NOOP",
+      "topic": "profile | preferences | events | goals | 自定义安全 slug",
+      "category": "profile | preference | event | goal | fact",
+      "content": "新增或更新后的完整记忆内容",
+      "target": "UPDATE/DELETE 要修改的旧记忆原文",
+      "reason": "简短原因"
+    }
   ],
-  "new_memory": [
-    {"type": "类型", "content": "内容", "importance": 0.0-1.0}
-  ],
-  "summary": "对话摘要（一段话，概括用户近期关注的内容）"
+  "summary": "对话摘要（一段话，不超过100字）"
 }
 
 规则：
-1. profile_update: 提取稳定的用户信息，如职业、学校、专业、兴趣、偏好、宿舍号等
-2. new_memory: 提取重要事件、目标、偏好等，importance 表示重要程度（0-1）
-3. summary: 对近期对话的简要总结，不超过100字
-4. 如果某类信息没有新内容，对应字段返回空数组
-5. memory_type 只能是: profile / event / preference / goal
-6. 只提取明确的信息，不要猜测
+1. 对照「当前核心记忆索引」和上下文，先判断已有记忆：
+   - ADD：全新且长期有用的稳定事实（偏好、画像、目标、重大事件）
+   - UPDATE：旧事实过时、被纠正或需要合并；target 必须填写旧条目原文，content 填更新后的完整条目
+   - DELETE：旧事实明确失效或被用户否定；target 填旧条目原文
+   - NOOP：没有新信息或与已有记忆重复，不产生变更
+2. 禁止无脑重复添加相同或近义记忆；摘要只放 summary，不要重复写成 operations
+3. 只提取对话中明确表达的信息，不猜测；临时寒暄、一次性信息不要写入
+4. 禁止把密码、验证码、API Key、Token、密钥写入任何记忆
+5. 若没有长期记忆变更，返回 {"operations":[{"op":"NOOP","reason":"无新增长期记忆"}],"summary":"..."}
 
-当前用户画像：
+当前时间（Asia/Shanghai）：
+{now}
+
+当前用户画像（旧 SQLite 遗留，仅供分析）：
 {profiles}
 
 当前摘要：
 {summary}
 
+当前核心记忆索引（MEMORY.md）：
+{memory_index}
+
 近期对话：
 {messages}
 
-请输出 JSON：`
+请只输出 JSON：`
 
 // ============ JSON 提取（解析容错） ============
 
@@ -73,22 +89,18 @@ const MEMORY_AGENT_PROMPT = `你是一个记忆管理助手。你的任务是分
  * 容错策略（LLM 可能不严格遵守"只输出 JSON"指令）：
  * 1. 剥离 markdown 代码栅栏（```json ... ``` / ``` ... ```）
  * 2. 允许 JSON 前后有其他说明文本，从首个 '{' 开始按括号配对截取平衡块
- *    （正确跳过字符串字面量内的 '{' '}' 和转义引号，比 indexOf/lastIndexOf 更稳）
- *
- * @returns JSON 对象字符串；无法提取时返回 null
+ *    （正确跳过字符串字面量内的 '{' '}' 和转义引号）
  */
 export function extractJsonBlock(content: string): string | null {
   if (!content) return null
 
   let text = content.trim()
 
-  // 1. 剥离 markdown 代码栅栏（栅栏未闭合的场景由第 2 步兜底）
   const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (fenceMatch) {
     text = fenceMatch[1].trim()
   }
 
-  // 2. 从首个 '{' 开始截取括号平衡的 JSON 块
   const start = text.indexOf('{')
   if (start === -1) return null
 
@@ -122,17 +134,45 @@ export function extractJsonBlock(content: string): string | null {
     }
   }
 
-  // 括号始终未闭合（截断/损坏的响应），无法提取
   return null
 }
 
-/**
- * 生成用于日志的响应内容摘要（截断，避免刷屏）
- */
 function summarizeForLog(content: string | undefined): string {
   const text = (content ?? '').trim()
   if (!text) return 'empty response'
   return text.length > 200 ? `${text.slice(0, 200)}...` : text
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function formatShanghaiNow(now: Date = new Date()): string {
+  const shanghai = new Date(now.getTime() + 8 * 60 * 60 * 1000)
+  const y = shanghai.getUTCFullYear()
+  const m = String(shanghai.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(shanghai.getUTCDate()).padStart(2, '0')
+  const hh = String(shanghai.getUTCHours()).padStart(2, '0')
+  const mm = String(shanghai.getUTCMinutes()).padStart(2, '0')
+  return `${y}-${m}-${d} ${hh}:${mm}`
+}
+
+function fillPrompt(template: string, values: Record<string, string>): string {
+  return template.replace(/\{(now|profiles|summary|memory_index|messages)\}/g, (_, key: string) => values[key] ?? '')
+}
+
+function topicForLegacyType(type: string): { topic: string; category: string } {
+  switch (type.toLowerCase()) {
+    case 'profile':
+      return { topic: 'profile', category: 'profile' }
+    case 'preference':
+      return { topic: 'preferences', category: 'preference' }
+    case 'goal':
+      return { topic: 'goals', category: 'goal' }
+    case 'event':
+    default:
+      return { topic: 'events', category: 'event' }
+  }
 }
 
 // ============ Worker 状态 ============
@@ -140,25 +180,21 @@ function summarizeForLog(content: string | undefined): string {
 class MemoryWorkerImpl {
   private timer: NodeJS.Timeout | null = null
   private running = false
-  private processing = new Set<string>()  // 正在处理的用户
+  private processing = new Set<string>()
+  private activeCount = 0
+  private slotWaiters: Array<() => void> = []
 
-  /**
-   * 启动 Worker
-   */
   start(): void {
     if (this.timer) return
 
     this.timer = setInterval(() => this.scan(), SCAN_INTERVAL)
-
-    // 进程退出时清理
     process.on('exit', () => this.stop())
 
-    console.log(`[MemoryWorker] Started with interval=${SCAN_INTERVAL / 1000}s, threshold=${TRIGGER_THRESHOLD}`)
+    console.log(
+      `[MemoryWorker] Started with interval=${SCAN_INTERVAL / 1000}s, threshold=${TRIGGER_THRESHOLD}, maxConcurrency=${MEMORY_WORKER_MAX_CONCURRENCY}`,
+    )
   }
 
-  /**
-   * 停止 Worker
-   */
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer)
@@ -167,37 +203,51 @@ class MemoryWorkerImpl {
     console.log('[MemoryWorker] Stopped')
   }
 
-  /**
-   * 手动触发某个用户的记忆整理
-   */
   async trigger(userId: string): Promise<boolean> {
     return this.processUser(userId)
   }
 
-  /**
-   * 获取 Worker 状态
-   */
-  getStatus(): { running: boolean; processing: string[] } {
+  getStatus(): {
+    running: boolean
+    processing: string[]
+    activeCount: number
+    queuedCount: number
+    maxConcurrency: number
+  } {
     return {
       running: this.timer !== null,
       processing: Array.from(this.processing),
+      activeCount: this.activeCount,
+      queuedCount: this.slotWaiters.length,
+      maxConcurrency: MEMORY_WORKER_MAX_CONCURRENCY,
     }
   }
 
-  // ============ 内部方法 ============
+  // ============ 并发槽位 ============
 
-  /**
-   * 扫描所有用户的未处理消息
-   */
+  private async acquireSlot(): Promise<void> {
+    while (this.activeCount >= MEMORY_WORKER_MAX_CONCURRENCY) {
+      await new Promise<void>((resolve) => {
+        this.slotWaiters.push(resolve)
+      })
+    }
+    this.activeCount++
+  }
+
+  private releaseSlot(): void {
+    this.activeCount = Math.max(0, this.activeCount - 1)
+    const next = this.slotWaiters.shift()
+    if (next) next()
+  }
+
+  // ============ 扫描与处理 ============
+
   private async scan(): Promise<void> {
     if (this.running) return
     this.running = true
 
     try {
-      // 获取所有有未处理消息的用户
       const unprocessed = memoryManager.getUnprocessedMessages(undefined, 1000)
-
-      // 按用户分组
       const userGroups = new Map<string, MemoryMessage[]>()
       for (const msg of unprocessed) {
         const group = userGroups.get(msg.user_id) || []
@@ -205,12 +255,10 @@ class MemoryWorkerImpl {
         userGroups.set(msg.user_id, group)
       }
 
-      // 检查每个用户是否达到阈值
       for (const [userId, messages] of userGroups) {
         if (messages.length >= TRIGGER_THRESHOLD && !this.processing.has(userId)) {
           console.log(`[MemoryWorker] Triggering for user ${userId} (${messages.length} unprocessed)`)
-          // 异步处理，不阻塞扫描
-          this.processUser(userId).catch(err => {
+          this.processUser(userId).catch((err) => {
             console.error(`[MemoryWorker] Error processing user ${userId}:`, err)
           })
         }
@@ -222,121 +270,183 @@ class MemoryWorkerImpl {
     }
   }
 
-  /**
-   * 处理单个用户的记忆整理
-   */
   private async processUser(userId: string): Promise<boolean> {
     if (this.processing.has(userId)) return false
     this.processing.add(userId)
+    let slotAcquired = false
 
     try {
-      // 1. 获取未处理消息
-      const messages = memoryManager.getUnprocessedMessages(userId, MAX_MESSAGES_PER_BATCH)
-      if (messages.length === 0) return false
-
-      // 2. 获取当前画像和摘要
-      const profiles = memoryManager.getProfiles(userId)
-      const summary = memoryManager.getSummary(userId)
-
-      // 3. 构建 Memory Agent 输入
-      const profilesStr = profiles.length > 0
-        ? profiles.map(p => `${p.key}: ${p.value}`).join('\n')
-        : '暂无'
-
-      const summaryStr = summary?.summary || '暂无'
-
-      const messagesStr = messages
-        .map(m => `[${m.role}] ${m.content}`)
-        .join('\n')
-
-      const prompt = MEMORY_AGENT_PROMPT
-        .replace('{profiles}', profilesStr)
-        .replace('{summary}', summaryStr)
-        .replace('{messages}', messagesStr)
-
-      // 4. 获取 LLM 配置
-      const globalConfig = configManager.getConfig().ai
-      const userAiConfig = getUserAIConfig(userId)
-
-      const llmConfig = {
-        baseUrl: userAiConfig?.base_url || globalConfig.baseUrl,
-        apiKey: userAiConfig?.api_key || globalConfig.apiKey,
-        model: userAiConfig?.model || globalConfig.model,
-        maxTokens: 1024,
-        temperature: 0.3,  // 低温度，更确定性的输出
-      }
-
-      // 5. 调用 LLM
-      const response = await callLLM({
-        messages: [
-          { role: 'system', content: '你是一个记忆管理助手，只输出 JSON，不要输出其他内容。' },
-          { role: 'user', content: prompt },
-        ],
-        config: llmConfig,
-      })
-
-      if (response.error) {
-        console.error(`[MemoryWorker] LLM error for user ${userId}:`, response.error)
-        return false
-      }
-
-      // 6. 解析结果
-      const result = this.parseResponse(response.content)
-      if (!result) {
-        // 解析失败：将本批消息标记为已处理，放弃本轮摘要。
-        // 若不标记，消息会持续堆积并每轮重新触发 LLM，形成无限重试。
-        // 记忆摘要丢失一轮回合可接受，无限重试不可接受。
-        memoryManager.markProcessed(messages.map(m => m.id))
-        const reason = summarizeForLog(response.content)
-        console.error(
-          `[MemoryWorker] Give up parsing for user ${userId} (${messages.length} messages marked processed): ${reason}`
-        )
-        return false
-      }
-
-      // 7. 更新数据库
-      this.applyResult(userId, result, messages)
-
-      // 8. 标记消息为已处理
-      memoryManager.markProcessed(messages.map(m => m.id))
-
-      // 9. 使缓存失效
-      memoryManager.invalidateCache(userId)
-
-      logger.logSystem('MemoryWorker: processed', {
-        userId,
-        messageCount: messages.length,
-        profileUpdates: result.profile_update?.length || 0,
-        newMemories: result.new_memory?.length || 0,
-        hasSummary: !!result.summary,
-      })
-
-      console.log(`[MemoryWorker] Processed user ${userId}: ${messages.length} messages`)
-      return true
-
+      await this.acquireSlot()
+      slotAcquired = true
+      return await this.executeProcessing(userId)
     } catch (err) {
       console.error(`[MemoryWorker] Error processing user ${userId}:`, err)
       return false
     } finally {
+      if (slotAcquired) this.releaseSlot()
       this.processing.delete(userId)
     }
   }
 
-  /**
-   * 解析 LLM 响应为结构化数据
-   */
+  private async executeProcessing(userId: string): Promise<boolean> {
+    // 1. 获取未处理消息
+    const messages = memoryManager.getUnprocessedMessages(userId, MAX_MESSAGES_PER_BATCH)
+    if (messages.length === 0) return false
+
+    // 2. 获取当前画像、摘要与 Markdown 核心索引
+    const profiles = memoryManager.getProfiles(userId)
+    const summary = memoryManager.getSummary(userId)
+    const currentSummary = summary?.summary || ''
+
+    const profilesStr = profiles.length > 0
+      ? profiles.map(p => `${p.key}: ${p.value}`).join('\n')
+      : '暂无'
+
+    const messagesStr = messages
+      .map(m => `[${m.role}] ${m.content}`)
+      .join('\n')
+
+    const indexText = markdownStore.getIndexText(userId) || '暂无'
+
+    const prompt = fillPrompt(MEMORY_AGENT_PROMPT, {
+      now: formatShanghaiNow(),
+      profiles: profilesStr,
+      summary: currentSummary || '暂无',
+      memory_index: indexText,
+      messages: messagesStr,
+    })
+
+    // 3. 获取 LLM 配置
+    const globalConfig = configManager.getConfig().ai
+    const userAiConfig = getUserAIConfig(userId)
+
+    const llmConfig = {
+      baseUrl: userAiConfig?.base_url || globalConfig.baseUrl,
+      apiKey: userAiConfig?.api_key || globalConfig.apiKey,
+      model: userAiConfig?.model || globalConfig.model,
+      maxTokens: 1024,
+      temperature: 0.3,
+    }
+
+    // 4. 调用 LLM
+    const response = await callLLM({
+      messages: [
+        { role: 'system', content: '你是一个记忆管理助手，只输出 JSON，不要输出其他内容。' },
+        { role: 'user', content: prompt },
+      ],
+      config: llmConfig,
+    })
+
+    if (response.error) {
+      console.error(`[MemoryWorker] LLM error for user ${userId}:`, response.error)
+      logger.logSystem('MemoryWorker: llm_error', {
+        userId,
+        messageCount: messages.length,
+        error: response.error,
+      })
+      return false
+    }
+
+    // 5. 解析结果
+    const result = this.parseResponse(response.content)
+    if (!result) {
+      // 保持防无限重试：明确记录解析失败与本批已消化消息数，不静默丢弃。
+      memoryManager.markProcessed(messages.map(m => m.id))
+      const reason = summarizeForLog(response.content)
+      console.error(
+        `[MemoryWorker] Give up parsing for user ${userId} (${messages.length} messages marked processed): ${reason}`,
+      )
+      logger.logSystem('MemoryWorker: parse_failed', {
+        userId,
+        messageCount: messages.length,
+        reason,
+      })
+      return false
+    }
+
+    // 6. 按 ADD / UPDATE / DELETE / NOOP 落地到 Markdown
+    const operations = this.toMemoryOperations(result)
+    const applied = operations.length > 0
+      ? markdownStore.applyOperations(userId, operations)
+      : { changed: false, results: [] }
+
+    if (result.invalidOperations > 0) {
+      console.warn(`[MemoryWorker] Ignored ${result.invalidOperations} invalid operation(s) for user ${userId}`)
+      logger.logSystem('MemoryWorker: invalid_operations', {
+        userId,
+        invalidOperations: result.invalidOperations,
+      })
+    }
+
+    for (const opResult of applied.results) {
+      console.log(`[MemoryWorker] op=${opResult.operation.op} action=${opResult.action} changed=${opResult.changed}: ${opResult.message}`)
+    }
+
+    // 7. 摘要仅在内容变化时更新（旧 conversation summary 兼容字段）
+    const trimmedSummary = result.summary.trim()
+    const summaryChanged = !!trimmedSummary && trimmedSummary !== currentSummary
+    if (summaryChanged) {
+      const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : undefined
+      memoryManager.updateSummary(userId, trimmedSummary, lastMessageId)
+    }
+
+    // 8. 标记消息已处理
+    memoryManager.markProcessed(messages.map(m => m.id))
+
+    // 9. 仅在真实产生变更时刷新缓存
+    const anyChanged = applied.changed || summaryChanged
+    if (anyChanged) memoryManager.invalidateCache(userId)
+
+    const counts = { ADD: 0, UPDATE: 0, DELETE: 0, NOOP: 0 }
+    for (const opResult of applied.results) {
+      if (opResult.changed && opResult.action !== 'NOOP') counts[opResult.action]++
+      else counts.NOOP++
+    }
+
+    logger.logSystem('MemoryWorker: processed', {
+      userId,
+      messageCount: messages.length,
+      operationCount: operations.length,
+      added: counts.ADD,
+      updated: counts.UPDATE,
+      deleted: counts.DELETE,
+      noop: counts.NOOP,
+      markdownChanged: applied.changed,
+      summaryChanged,
+      cacheInvalidated: anyChanged,
+      hasSummary: !!trimmedSummary,
+    })
+
+    console.log(`[MemoryWorker] Processed user ${userId}: ${messages.length} messages`)
+    return true
+  }
+
   private parseResponse(content: string): MemoryAgentResult | null {
     try {
-      // 提取 JSON（剥离代码栅栏、按平衡块截取，容忍响应中的其他文本）
       const jsonStr = extractJsonBlock(content)
       if (!jsonStr) return null
 
-      const parsed = JSON.parse(jsonStr)
+      const parsed = JSON.parse(jsonStr) as Record<string, unknown>
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
 
-      // 验证结构
-      if (typeof parsed !== 'object' || parsed === null) return null
+      const rawOps = Array.isArray(parsed.operations)
+        ? parsed.operations
+        : (Array.isArray(parsed.memory_operations) ? parsed.memory_operations : null)
+
+      const operations: MemoryOperation[] = []
+      let invalidOperations = 0
+      if (rawOps) {
+        for (const item of rawOps) {
+          const normalized = this.normalizeOperation(item)
+          if (normalized) operations.push(normalized)
+          else invalidOperations++
+        }
+      }
 
       return {
+        operations,
+        operationsFieldPresent: rawOps !== null,
+        invalidOperations,
         profile_update: Array.isArray(parsed.profile_update) ? parsed.profile_update : [],
         new_memory: Array.isArray(parsed.new_memory) ? parsed.new_memory : [],
         summary: typeof parsed.summary === 'string' ? parsed.summary : '',
@@ -346,47 +456,72 @@ class MemoryWorkerImpl {
     }
   }
 
-  /**
-   * 将 Memory Agent 结果应用到数据库
-   */
-  private applyResult(userId: string, result: MemoryAgentResult, messages: MemoryMessage[]): void {
-    // 1. 更新用户画像
-    if (result.profile_update && result.profile_update.length > 0) {
-      memoryManager.updateProfiles(
-        userId,
-        result.profile_update.map(p => ({
-          key: p.key,
-          value: p.value,
-          confidence: 0.8,
-        }))
-      )
-    }
+  private normalizeOperation(raw: unknown): MemoryOperation | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const item = raw as Record<string, unknown>
+    const opRaw = (asString(item.op) || asString(item.action) || '').toUpperCase()
+    if (!['ADD', 'UPDATE', 'DELETE', 'NOOP'].includes(opRaw)) return null
 
-    // 2. 添加长期记忆
-    if (result.new_memory && result.new_memory.length > 0) {
-      memoryManager.addMemories(
-        userId,
-        result.new_memory.map(m => ({
-          memory_type: m.type as 'profile' | 'event' | 'preference' | 'goal',
-          content: m.content,
-          importance: Math.min(1, Math.max(0, m.importance || 0.5)),
-        }))
-      )
-    }
+    const op = opRaw as MemoryOperation['op']
+    const rawType = asString(item.memory_type) || asString(item.type)
+    const legacyMapping = rawType ? topicForLegacyType(rawType) : null
+    const topic = asString(item.topic) || legacyMapping?.topic
+    const category = asString(item.category) || legacyMapping?.category
 
-    // 3. 更新摘要
-    if (result.summary) {
-      const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : undefined
-      memoryManager.updateSummary(userId, result.summary, lastMessageId)
+    return {
+      op,
+      topic,
+      category,
+      content: asString(item.content),
+      target: asString(item.target) || asString(item.old_content) || asString(item.query),
+      date: asString(item.date),
+      reason: asString(item.reason),
     }
+  }
+
+  private toMemoryOperations(result: MemoryAgentResult): MemoryOperation[] {
+    if (result.operationsFieldPresent) return result.operations
+
+    // 兼容旧模型输出（new_memory/profile_update）并转为 ADD，由存储层规范化查重
+    const operations: MemoryOperation[] = []
+    for (const profile of result.profile_update) {
+      if (!profile || typeof profile !== 'object') continue
+      const key = asString((profile as Record<string, unknown>).key)
+      const value = asString((profile as Record<string, unknown>).value)
+      if (!key || !value) continue
+      operations.push({
+        op: 'ADD',
+        topic: 'profile',
+        category: 'profile',
+        content: `${key}: ${value}`,
+      })
+    }
+    for (const memory of result.new_memory) {
+      if (!memory || typeof memory !== 'object') continue
+      const item = memory as Record<string, unknown>
+      const content = asString(item.content)
+      if (!content) continue
+      const type = asString(item.type) || 'event'
+      const mapping = topicForLegacyType(type)
+      operations.push({
+        op: 'ADD',
+        topic: mapping.topic,
+        category: mapping.category,
+        content,
+      })
+    }
+    return operations
   }
 }
 
 // ============ 类型定义 ============
 
 interface MemoryAgentResult {
-  profile_update: Array<{ key: string; value: string }>
-  new_memory: Array<{ type: string; content: string; importance: number }>
+  operations: MemoryOperation[]
+  operationsFieldPresent: boolean
+  invalidOperations: number
+  profile_update: unknown[]
+  new_memory: unknown[]
   summary: string
 }
 

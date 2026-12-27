@@ -16,7 +16,7 @@ const {
   mockAddMessage, mockGetRecentMessages, mockGetProfiles, mockGetSummary,
   mockGetEntries, mockSearchEntries, mockUpsertProfile, mockUpsertProfiles,
   mockUpsertSummary, mockAddEntry, mockAddEntries, mockMarkMessagesProcessed,
-  mockGetUnprocessedMessages, mockGetUnprocessedCount, mockClearAllMemory,
+  mockGetUnprocessedMessages, mockGetUnprocessedCount, mockClearAllMemory, mockGetIndexText,
 } = vi.hoisted(() => ({
   mockAddMessage: vi.fn(),
   mockGetRecentMessages: vi.fn(),
@@ -33,6 +33,7 @@ const {
   mockGetUnprocessedMessages: vi.fn(),
   mockGetUnprocessedCount: vi.fn(),
   mockClearAllMemory: vi.fn(),
+  mockGetIndexText: vi.fn(),
 }))
 
 vi.mock('../store', () => ({
@@ -72,6 +73,12 @@ vi.mock('../cache', () => ({
   },
 }))
 
+vi.mock('../markdown-store', () => ({
+  markdownStore: {
+    getIndexText: mockGetIndexText,
+  },
+}))
+
 // Import manager after mocking
 import { memoryManager } from '../manager'
 
@@ -82,6 +89,7 @@ describe('Memory Manager', () => {
     // 默认缓存未命中
     mockCacheGet.mockReturnValue(null)
     mockCacheGetStats.mockReturnValue({ size: 0, ttl: 300 })
+    mockGetIndexText.mockReturnValue('')
   })
 
   describe('buildContext', () => {
@@ -156,6 +164,19 @@ describe('Memory Manager', () => {
       const context = memoryManager.buildContext('user1', '我想找实习')
 
       expect(context.relatedMemories.length).toBeGreaterThan(0)
+    })
+
+    it('应该把核心记忆索引作为稳定字段返回', () => {
+      mockGetRecentMessages.mockReturnValue([])
+      mockGetProfiles.mockReturnValue([])
+      mockGetSummary.mockReturnValue(null)
+      mockGetEntries.mockReturnValue([])
+      mockGetIndexText.mockReturnValue('# 核心记忆索引\n\n- [2026-12-27][preference] 喜欢简洁回复')
+
+      const context = memoryManager.buildContext('user1')
+
+      expect(context.coreMemoryIndex).toContain('喜欢简洁回复')
+      expect(context.relatedMemories).toEqual([])
     })
 
     it('应该使用缓存数据', () => {

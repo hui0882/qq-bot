@@ -5,11 +5,13 @@ import { getUserAIConfig, upsertUserAIConfig } from '@/lib/db/queries/ai'
 import type { ToolDefinition } from './types'
 // 定时任务工具统一定义（spec P7 去重：删除本文件的内联拷贝，避免两份定义漂移）
 import { CRON_TOOLS } from '@/lib/cron/tools'
+import { MEMORY_TOOLS, executeMemoryTool } from '@/lib/memory/tools'
 
 // ============ 工具定义（OpenAI 格式） ============
 
 export const PROMPT_TOOLS: ToolDefinition[] = [
   ...CRON_TOOLS,
+  ...MEMORY_TOOLS,
   {
     type: 'function',
     function: {
@@ -113,6 +115,14 @@ export async function executeToolCall(userId: string | number, toolName: string,
         custom_system_prompt: null,
       })
       return { success: true, message: '✅ 个人提示词已清除，将使用全局默认提示词。' }
+    }
+
+    // 长期 Markdown 记忆工具（按需检索、读取主题区块、保存与遗忘）
+    case 'memory_search':
+    case 'memory_read_topic':
+    case 'memory_save':
+    case 'memory_forget': {
+      return executeMemoryTool(userId, toolName, args)
     }
 
     // 定时任务工具（动态导入避免循环依赖）

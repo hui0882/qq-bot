@@ -11,6 +11,17 @@
 import { describe, it, expect, vi } from 'vitest'
 
 // 隔离：阻断 db / logger / engine 的导入期副作用（configManager、引擎链）
+vi.mock('@/lib/config', () => ({
+  configManager: {
+    getConfig: () => ({
+      channel: { active: 'qqbot', switcherEnabled: false },
+      log: { maxEntries: 100, persistToFile: false, logDir: 'data/logs' },
+      ai: {},
+    }),
+    onUpdate: vi.fn(),
+  },
+}))
+
 vi.mock('@/lib/db/queries/ai', () => ({
   getUserAIConfig: vi.fn(),
   upsertUserAIConfig: vi.fn(),
@@ -24,6 +35,7 @@ vi.mock('@/lib/cron/engine', () => ({
     unregisterTask: vi.fn(),
   }),
 }))
+
 
 import { PROMPT_TOOLS } from '../tools'
 import { CRON_TOOLS } from '@/lib/cron/tools'
@@ -58,5 +70,11 @@ describe('AI 工具定义去重（P7）', () => {
     expect(names).toContain('set_prompt')
     expect(names).toContain('get_prompt')
     expect(names).toContain('clear_prompt')
+    expect(names).toEqual(expect.arrayContaining([
+      'memory_search',
+      'memory_read_topic',
+      'memory_save',
+      'memory_forget',
+    ]))
   })
 })

@@ -8,14 +8,31 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 // Hoisted mocks
-const { mockExecuteCronToolCall } = vi.hoisted(() => ({
+const { mockExecuteCronToolCall, mockExecuteMemoryTool } = vi.hoisted(() => ({
   mockExecuteCronToolCall: vi.fn(),
+  mockExecuteMemoryTool: vi.fn(),
+}))
+
+vi.mock('@/lib/config', () => ({
+  configManager: {
+    getConfig: () => ({
+      channel: { active: 'qqbot', switcherEnabled: false },
+      log: { maxEntries: 100, persistToFile: false, logDir: 'data/logs' },
+      ai: {},
+    }),
+    onUpdate: vi.fn(),
+  },
 }))
 
 // Mock 定时任务工具模块（CRON_TOOLS 为静态导入，executeCronToolCall 为动态导入）
 vi.mock('@/lib/cron/tools', () => ({
   CRON_TOOLS: [],
   executeCronToolCall: mockExecuteCronToolCall,
+}))
+
+vi.mock('@/lib/memory/tools', () => ({
+  MEMORY_TOOLS: [],
+  executeMemoryTool: mockExecuteMemoryTool,
 }))
 
 // Mock AI 配置查询，避免引入真实 db
@@ -132,5 +149,27 @@ describe('executeToolCall - 定时任务工具成功判定', () => {
 
     expect(result.success).toBe(true)
     expect(result.message).toBe(message)
+  })
+})
+
+
+describe('executeToolCall - 长期记忆工具路由', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it.each([
+    ['memory_search', { query: '学校' }],
+    ['memory_read_topic', { topic: 'profile' }],
+    ['memory_save', { content: '喜欢简洁回复' }],
+    ['memory_forget', { query: '旧偏好' }],
+  ])('%s 路由到 executeMemoryTool 并透传 userId/args', async (toolName, args) => {
+    mockExecuteMemoryTool.mockResolvedValue({ success: true, message: `${toolName} ok` })
+
+    const result = await executeToolCall(456, toolName, args)
+
+    expect(mockExecuteMemoryTool).toHaveBeenCalledWith(456, toolName, args)
+    expect(mockExecuteCronToolCall).not.toHaveBeenCalled()
+    expect(result).toEqual({ success: true, message: `${toolName} ok` })
   })
 })

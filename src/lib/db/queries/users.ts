@@ -7,6 +7,7 @@
  */
 
 import { db } from '../index'
+import { deleteUserMemoryDirectory } from '@/lib/memory/markdown-store'
 
 // ============ 类型定义 ============
 
@@ -125,18 +126,32 @@ export async function getOrFetchNickname(qqId: string): Promise<string | null> {
 }
 
 /**
- * 删除用户（级联删除设置）
+ * 删除用户（级联删除设置、短期对话记忆与长期 Markdown 记忆目录）
  */
 export function deleteUser(qqId: string): boolean {
   const transaction = db.transaction(() => {
     db.prepare('DELETE FROM user_settings WHERE user_id = ?').run(qqId)
     db.prepare('DELETE FROM user_ai_configs WHERE user_id = ?').run(qqId)
     db.prepare('DELETE FROM ai_conversations WHERE user_id = ?').run(qqId)
+    // 同步清理该用户所有 memory_* 表数据
+    db.prepare('DELETE FROM memory_messages WHERE user_id = ?').run(qqId)
+    db.prepare('DELETE FROM memory_summaries WHERE user_id = ?').run(qqId)
+    db.prepare('DELETE FROM memory_profiles WHERE user_id = ?').run(qqId)
+    db.prepare('DELETE FROM memory_entries WHERE user_id = ?').run(qqId)
     const result = db.prepare('DELETE FROM users WHERE qq_id = ?').run(qqId)
     return result.changes > 0
   })
 
-  return transaction() as boolean
+  const deleted = transaction() as boolean
+
+  // 数据库表清理完成后同步删除 data/memories/<safeUserId>/，路径由 safeUserId 严格校验
+  try {
+    deleteUserMemoryDirectory(qqId)
+  } catch (err) {
+    console.error(`[DB] Failed to delete Markdown memory directory for user ${qqId}:`, err)
+  }
+
+  return deleted
 }
 
 // ============ 用户设置（EAV 模式） ============

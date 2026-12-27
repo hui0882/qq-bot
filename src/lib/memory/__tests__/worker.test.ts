@@ -1,41 +1,41 @@
 /**
  * Memory Worker 单元测试
  *
- * 测试内容：
- * 1. extractJsonBlock 解析容错：栅栏剥离 / 平衡块截取 / 字符串内花括号与转义
- * 2. 解析失败时本批消息标记为已处理（防无限重试、防未处理消息堆积）
- * 3. 容错增强生效：带栅栏 / 前后缀说明文本的响应也能成功消化队列
- * 4. LLM 暂态错误（response.error）时不标记已处理，保留队列等下轮重试
+ * 覆盖：
+ * - JSON 提取容错
+ * - 解析失败明确记录并消化队列（防无限重试）
+ * - ADD / UPDATE / DELETE / NOOP 操作规范化落地
+ * - NOOP 不写 Markdown、不刷新缓存
+ * - 全局并发上限 2
+ * - LLM 暂态错误保留队列
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest'
-
-// ============ Mock 依赖 ============
 
 const {
   mockGetUnprocessedMessages,
   mockGetProfiles,
   mockGetSummary,
   mockMarkProcessed,
-  mockUpdateProfiles,
-  mockAddMemories,
   mockUpdateSummary,
   mockInvalidateCache,
   mockCallLLM,
   mockGetUserAIConfig,
   mockLogSystem,
+  mockGetIndexText,
+  mockApplyOperations,
 } = vi.hoisted(() => ({
   mockGetUnprocessedMessages: vi.fn(),
   mockGetProfiles: vi.fn(),
   mockGetSummary: vi.fn(),
   mockMarkProcessed: vi.fn(),
-  mockUpdateProfiles: vi.fn(),
-  mockAddMemories: vi.fn(),
   mockUpdateSummary: vi.fn(),
   mockInvalidateCache: vi.fn(),
   mockCallLLM: vi.fn(),
   mockGetUserAIConfig: vi.fn(),
   mockLogSystem: vi.fn(),
+  mockGetIndexText: vi.fn(),
+  mockApplyOperations: vi.fn(),
 }))
 
 vi.mock('../manager', () => ({
@@ -44,10 +44,15 @@ vi.mock('../manager', () => ({
     getProfiles: mockGetProfiles,
     getSummary: mockGetSummary,
     markProcessed: mockMarkProcessed,
-    updateProfiles: mockUpdateProfiles,
-    addMemories: mockAddMemories,
     updateSummary: mockUpdateSummary,
     invalidateCache: mockInvalidateCache,
+  },
+}))
+
+vi.mock('../markdown-store', () => ({
+  markdownStore: {
+    getIndexText: mockGetIndexText,
+    applyOperations: mockApplyOperations,
   },
 }))
 
@@ -62,21 +67,21 @@ vi.mock('../../config', () => ({
 }))
 
 vi.mock('../../db/queries/ai', () => ({ getUserAIConfig: mockGetUserAIConfig }))
-
 vi.mock('../../logger', () => ({ logger: { logSystem: mockLogSystem } }))
 
-// Mock 之后再导入被测模块
-import { extractJsonBlock, getMemoryWorker } from '../worker'
+import {
+  MEMORY_WORKER_MAX_CONCURRENCY,
+  extractJsonBlock,
+  getMemoryWorker,
+} from '../worker'
 import type { MemoryMessage } from '../store'
-
-// ============ 测试数据 ============
 
 const USER_ID = '10002'
 
-function makeMessages(count: number): MemoryMessage[] {
+function makeMessages(count: number, userId = USER_ID): MemoryMessage[] {
   return Array.from({ length: count }, (_, i) => ({
     id: i + 1,
-    user_id: USER_ID,
+    user_id: userId,
     role: 'user' as const,
     content: `测试消息 ${i + 1}`,
     intent: null,
@@ -86,8 +91,10 @@ function makeMessages(count: number): MemoryMessage[] {
 }
 
 const VALID_RESULT = {
-  profile_update: [{ key: '职业', value: '学生' }],
-  new_memory: [{ type: 'event', content: '准备考研', importance: 0.8 }],
+  operations: [
+    { op: 'ADD', topic: 'profile', category: 'profile', content: '职业: 学生' },
+    { op: 'ADD', topic: 'events', category: 'event', content: '准备考研' },
+  ],
   summary: '用户近期在讨论考研复习计划。',
 }
 
@@ -98,21 +105,26 @@ function joinedErrorLog(): string {
 let worker: ReturnType<typeof getMemoryWorker>
 let errorSpy: MockInstance
 
-// ============ 测试 ============
+async function flushAsync(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
 
 describe('MemoryWorker', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     worker = getMemoryWorker()
-    // 静音并捕获错误日志（解析失败会 console.error，同时用于断言日志格式）
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'log').mockImplementation(() => {})
     mockGetProfiles.mockReturnValue([])
     mockGetSummary.mockReturnValue(null)
     mockGetUserAIConfig.mockReturnValue(null)
+    mockGetIndexText.mockReturnValue('')
+    mockApplyOperations.mockReturnValue({ changed: false, results: [] })
   })
 
   afterEach(() => {
     errorSpy.mockRestore()
+    vi.restoreAllMocks()
   })
 
   describe('extractJsonBlock（JSON 提取容错）', () => {
@@ -174,8 +186,8 @@ describe('MemoryWorker', () => {
     })
   })
 
-  describe('解析失败时消化队列（防无限重试）', () => {
-    it('响应无 JSON：本批消息标记为已处理，不再堆积', async () => {
+  describe('解析失败时消化队列并明确记录', () => {
+    it('响应无 JSON：本批消息标记已处理，不写文件、不刷新缓存', async () => {
       const messages = makeMessages(5)
       mockGetUnprocessedMessages.mockReturnValue(messages)
       mockCallLLM.mockResolvedValue({ content: '抱歉，我无法完成这个任务。' })
@@ -183,31 +195,30 @@ describe('MemoryWorker', () => {
       const result = await worker.trigger(USER_ID)
 
       expect(result).toBe(false)
-      // 关键断言：解析失败也必须消化队列，否则消息堆积、每轮重新触发 LLM
       expect(mockMarkProcessed).toHaveBeenCalledTimes(1)
       expect(mockMarkProcessed).toHaveBeenCalledWith([1, 2, 3, 4, 5])
-      // 不应用任何部分结果
-      expect(mockUpdateProfiles).not.toHaveBeenCalled()
-      expect(mockAddMemories).not.toHaveBeenCalled()
+      expect(mockApplyOperations).not.toHaveBeenCalled()
       expect(mockUpdateSummary).not.toHaveBeenCalled()
       expect(mockInvalidateCache).not.toHaveBeenCalled()
     })
 
-    it('响应为截断 JSON：同样标记已处理并放弃本轮', async () => {
+    it('响应为截断 JSON：同样标记已处理并记录 parse_failed', async () => {
       const messages = makeMessages(3)
       mockGetUnprocessedMessages.mockReturnValue(messages)
-      mockCallLLM.mockResolvedValue({ content: '{"profile_update": [{"key": "职业"' })
+      mockCallLLM.mockResolvedValue({ content: '{"operations": [{"op": "ADD"' })
 
       const result = await worker.trigger(USER_ID)
 
       expect(result).toBe(false)
-      expect(mockMarkProcessed).toHaveBeenCalledTimes(1)
       expect(mockMarkProcessed).toHaveBeenCalledWith([1, 2, 3])
+      expect(mockLogSystem).toHaveBeenCalledWith(
+        'MemoryWorker: parse_failed',
+        expect.objectContaining({ userId: USER_ID, messageCount: 3 }),
+      )
     })
 
     it('放弃日志包含 Give up parsing 与已处理消息数', async () => {
-      const messages = makeMessages(2)
-      mockGetUnprocessedMessages.mockReturnValue(messages)
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(2))
       mockCallLLM.mockResolvedValue({ content: 'not json at all' })
 
       await worker.trigger(USER_ID)
@@ -219,10 +230,8 @@ describe('MemoryWorker', () => {
     })
 
     it('超长失败响应在日志中被截断（防刷屏）', async () => {
-      const messages = makeMessages(1)
-      mockGetUnprocessedMessages.mockReturnValue(messages)
-      const longText = 'x'.repeat(500)
-      mockCallLLM.mockResolvedValue({ content: longText })
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(1))
+      mockCallLLM.mockResolvedValue({ content: 'x'.repeat(500) })
 
       await worker.trigger(USER_ID)
 
@@ -232,53 +241,163 @@ describe('MemoryWorker', () => {
     })
   })
 
-  describe('容错增强生效（带栅栏/前后缀的响应成功消化）', () => {
-    it('```json 栅栏包裹的合法响应正常处理', async () => {
-      const messages = makeMessages(5)
-      mockGetUnprocessedMessages.mockReturnValue(messages)
+  describe('ADD / UPDATE / DELETE / NOOP 落地', () => {
+    it('带 JSON 栅栏的操作响应被解析并传入 Markdown store，摘要变更才刷新缓存', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(5))
       mockCallLLM.mockResolvedValue({
         content: '```json\n' + JSON.stringify(VALID_RESULT, null, 2) + '\n```',
+      })
+      mockApplyOperations.mockReturnValue({
+        changed: true,
+        results: [
+          { operation: VALID_RESULT.operations[0], action: 'ADD', changed: true, topic: 'profile', message: 'ADD' },
+          { operation: VALID_RESULT.operations[1], action: 'UPDATE', changed: true, topic: 'events', message: 'UPDATE' },
+        ],
       })
 
       const result = await worker.trigger(USER_ID)
 
       expect(result).toBe(true)
-      expect(mockMarkProcessed).toHaveBeenCalledWith([1, 2, 3, 4, 5])
-      expect(mockUpdateProfiles).toHaveBeenCalledWith(
+      expect(mockApplyOperations).toHaveBeenCalledWith(
         USER_ID,
-        expect.arrayContaining([expect.objectContaining({ key: '职业', value: '学生' })])
+        VALID_RESULT.operations,
       )
-      expect(mockAddMemories).toHaveBeenCalled()
+      expect(mockMarkProcessed).toHaveBeenCalledWith([1, 2, 3, 4, 5])
       expect(mockUpdateSummary).toHaveBeenCalledWith(USER_ID, VALID_RESULT.summary, 5)
       expect(mockInvalidateCache).toHaveBeenCalledWith(USER_ID)
     })
 
-    it('JSON 前后带说明文本的响应正常处理', async () => {
-      const messages = makeMessages(1)
-      mockGetUnprocessedMessages.mockReturnValue(messages)
+    it('四种操作按规范化字段传给 applyOperations', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(2))
+      const operations = [
+        { op: 'add', topic: 'goals', category: 'goal', content: '通过考试' },
+        { op: 'UPDATE', topic: 'preferences', target: '喜欢甜食', content: '偏好低糖饮食' },
+        { op: 'delete', topic: 'events', target: '准备考研' },
+        { op: 'NOOP', reason: '无变化' },
+      ]
       mockCallLLM.mockResolvedValue({
-        content: `好的，这是提取结果：${JSON.stringify(VALID_RESULT)} 请查收。`,
+        content: JSON.stringify({ operations, summary: '' }),
+      })
+      mockApplyOperations.mockReturnValue({
+        changed: true,
+        results: operations.map(operation => ({
+          operation,
+          action: operation.op === 'NOOP' ? 'NOOP' : operation.op,
+          changed: operation.op !== 'NOOP',
+          message: 'ok',
+        })),
       })
 
       const result = await worker.trigger(USER_ID)
 
       expect(result).toBe(true)
-      expect(mockUpdateSummary).toHaveBeenCalledWith(USER_ID, VALID_RESULT.summary, 1)
+      expect(mockApplyOperations).toHaveBeenCalledWith(USER_ID, [
+        { op: 'ADD', topic: 'goals', category: 'goal', content: '通过考试', target: undefined, date: undefined, reason: undefined },
+        { op: 'UPDATE', topic: 'preferences', category: undefined, content: '偏好低糖饮食', target: '喜欢甜食', date: undefined, reason: undefined },
+        { op: 'DELETE', topic: 'events', category: undefined, content: undefined, target: '准备考研', date: undefined, reason: undefined },
+        { op: 'NOOP', topic: undefined, category: undefined, content: undefined, target: undefined, date: undefined, reason: '无变化' },
+      ])
+      expect(mockInvalidateCache).toHaveBeenCalledWith(USER_ID)
+    })
+
+    it('全部 NOOP 且摘要未变：不刷新缓存', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(1))
+      mockCallLLM.mockResolvedValue({
+        content: JSON.stringify({
+          operations: [{ op: 'NOOP', reason: '无新增长期记忆' }],
+          summary: '',
+        }),
+      })
+      mockApplyOperations.mockReturnValue({
+        changed: false,
+        results: [{ operation: { op: 'NOOP' }, action: 'NOOP', changed: false, message: '无变更' }],
+      })
+
+      const result = await worker.trigger(USER_ID)
+
+      expect(result).toBe(true)
+      expect(mockMarkProcessed).toHaveBeenCalledWith([1])
+      expect(mockInvalidateCache).not.toHaveBeenCalled()
+      expect(mockUpdateSummary).not.toHaveBeenCalled()
+    })
+
+    it('兼容旧 profile_update / new_memory 输出并转换为 ADD', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(1))
+      mockCallLLM.mockResolvedValue({
+        content: JSON.stringify({
+          profile_update: [{ key: '职业', value: '学生' }],
+          new_memory: [{ type: 'event', content: '准备考研', importance: 0.8 }],
+          summary: '',
+        }),
+      })
+      mockApplyOperations.mockReturnValue({ changed: true, results: [] })
+
+      await worker.trigger(USER_ID)
+
+      expect(mockApplyOperations).toHaveBeenCalledWith(USER_ID, [
+        expect.objectContaining({ op: 'ADD', topic: 'profile', category: 'profile', content: '职业: 学生' }),
+        expect.objectContaining({ op: 'ADD', topic: 'events', category: 'event', content: '准备考研' }),
+      ])
+    })
+
+    it('Prompt 中携带当前 Markdown 核心索引（不靠旧数据库转储）', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(5))
+      mockGetIndexText.mockReturnValue('- [2026-12-27][preference] 喜欢简洁回复')
+      mockCallLLM.mockResolvedValue({ content: '{"operations":[{"op":"NOOP"}],"summary":""}' })
+
+      await worker.trigger(USER_ID)
+
+      const request = mockCallLLM.mock.calls[0][0] as { messages: Array<{ content: string }> }
+      expect(request.messages[1].content).toContain('- [2026-12-27][preference] 喜欢简洁回复')
+      expect(request.messages[1].content).toContain('ADD | UPDATE | DELETE | NOOP')
     })
   })
 
-  describe('LLM 暂态错误保留重试', () => {
-    it('response.error 时不标记已处理（队列保留等下轮）', async () => {
-      const messages = makeMessages(5)
-      mockGetUnprocessedMessages.mockReturnValue(messages)
+  describe('并发上限与暂态错误', () => {
+    it('全局最多同时处理 2 个用户，队列自动续跑', async () => {
+      mockGetUnprocessedMessages.mockImplementation((userId?: string) => (
+        userId ? makeMessages(1, userId) : []
+      ))
+      const resolvers: Array<(value: { content: string }) => void> = []
+      mockCallLLM.mockImplementation(() => new Promise(resolve => resolvers.push(resolve)))
+
+      const p1 = worker.trigger('concurrent-1')
+      const p2 = worker.trigger('concurrent-2')
+      const p3 = worker.trigger('concurrent-3')
+      await flushAsync()
+
+      expect(MEMORY_WORKER_MAX_CONCURRENCY).toBe(2)
+      expect(mockCallLLM).toHaveBeenCalledTimes(2)
+      expect(worker.getStatus().activeCount).toBe(2)
+      expect(worker.getStatus().queuedCount).toBe(1)
+
+      resolvers.shift()!({ content: '{"operations":[{"op":"NOOP"}],"summary":""}' })
+      await flushAsync()
+
+      expect(mockCallLLM).toHaveBeenCalledTimes(3)
+      expect(worker.getStatus().activeCount).toBeLessThanOrEqual(2)
+
+      while (resolvers.length > 0) {
+        resolvers.shift()!({ content: '{"operations":[{"op":"NOOP"}],"summary":""}' })
+      }
+      await Promise.all([p1, p2, p3])
+      expect(worker.getStatus().activeCount).toBe(0)
+      expect(worker.getStatus().queuedCount).toBe(0)
+    })
+
+    it('response.error 时不标记已处理（队列保留等下轮）并记录结构化错误', async () => {
+      mockGetUnprocessedMessages.mockReturnValue(makeMessages(5))
       mockCallLLM.mockResolvedValue({ content: '', error: 'API 限流 (429)' })
 
       const result = await worker.trigger(USER_ID)
 
       expect(result).toBe(false)
       expect(mockMarkProcessed).not.toHaveBeenCalled()
-      expect(mockUpdateProfiles).not.toHaveBeenCalled()
-      expect(mockLogSystem).not.toHaveBeenCalled()
+      expect(mockApplyOperations).not.toHaveBeenCalled()
+      expect(mockLogSystem).toHaveBeenCalledWith(
+        'MemoryWorker: llm_error',
+        expect.objectContaining({ userId: USER_ID, error: 'API 限流 (429)' }),
+      )
     })
 
     it('无未处理消息时直接返回 false', async () => {

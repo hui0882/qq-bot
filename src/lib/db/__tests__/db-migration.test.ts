@@ -56,3 +56,17 @@ describe('users 表 nickname 列迁移', () => {
     expect((db.prepare('SELECT nickname FROM users WHERE qq_id = ?').get('legacy-user') as { nickname: string | null }).nickname).toBe('migrated-nick')
   })
 })
+
+describe('memory_messages 查询索引补齐', () => {
+  it('存在 (user_id, created_at) 与 (processed) 索引，支持历史窗口正序查询与 Worker 扫描', () => {
+    initDatabase()
+    const indexes = db.pragma('index_list(memory_messages)') as Array<{ name: string }>
+    const columnSets = indexes.map(index => {
+      const info = db.pragma(`index_info(${index.name})`) as Array<{ name: string }>
+      return { name: index.name, columns: info.map(col => col.name) }
+    })
+
+    expect(columnSets.some(idx => idx.columns.join(',') === 'user_id,created_at')).toBe(true)
+    expect(columnSets.some(idx => idx.columns.join(',') === 'processed')).toBe(true)
+  })
+})

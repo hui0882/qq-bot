@@ -71,7 +71,8 @@ export function addMessages(
   userId: string,
   messages: Array<{ role: 'user' | 'assistant'; content: string; intent?: string }>
 ): number[] {
-  const now = Date.now()
+  // 批量消息按顺序落在当前时刻之前，避免未来时间戳压过后续新消息
+  const now = Date.now() - Math.max(0, messages.length - 1)
   const ids: number[] = []
 
   const transaction = db.transaction(() => {
@@ -93,9 +94,12 @@ export function addMessages(
  * 获取用户最近 N 条消息
  */
 export function getRecentMessages(userId: string, limit: number = 10): MemoryMessage[] {
+  const safeLimit = Math.max(0, Math.floor(limit))
+  if (safeLimit === 0) return []
+  // 子查询取最新 N 条，外层按时间正序返回（旧 → 新），避免倒序窗口与冷缓存切片错位
   return db.prepare(
-    'SELECT * FROM memory_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT ?'
-  ).all(userId, limit) as MemoryMessage[]
+    'SELECT * FROM (SELECT * FROM memory_messages WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?) ORDER BY created_at ASC, id ASC'
+  ).all(userId, safeLimit) as MemoryMessage[]
 }
 
 /**

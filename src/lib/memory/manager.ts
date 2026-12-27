@@ -14,6 +14,7 @@ import * as store from './store'
 import { memoryCache } from './cache'
 import type { CachedContext } from './cache'
 import type { MemoryMessage, MemoryProfile, MemorySummary, MemoryEntry, MemoryEntryType } from './store'
+import { markdownStore } from './markdown-store'
 
 // ============ 类型定义 ============
 
@@ -22,6 +23,24 @@ export interface BuiltContext {
   conversationSummary: string
   recentMessages: Array<{ role: 'user' | 'assistant'; content: string }>
   relatedMemories: string[]
+  /** 冻结进静态 system 前缀的核心记忆索引（只读，≤ 4KB） */
+  coreMemoryIndex: string
+}
+
+/** 单条历史消息进入上下文时的字符上限（含时间戳前缀） */
+export const MAX_HISTORY_MESSAGE_CHARS = 1200
+
+/** 缓存内保留的最近消息上限（10 轮 = 20 条，默认配置可完整覆盖） */
+export const MAX_CACHED_RECENT_MESSAGES = 100
+
+/** 裁剪到字符上限，保留结尾截断标记 */
+export function truncateHistoryMessage(content: string, maxChars: number = MAX_HISTORY_MESSAGE_CHARS): string {
+  if (content.length <= maxChars) return content
+  if (maxChars <= 0) return ''
+  const suffix = '…[已截断]'
+  if (maxChars <= suffix.length) return content.slice(0, maxChars)
+  const keep = maxChars - suffix.length
+  return `${content.slice(0, keep)}${suffix}`
 }
 
 // ============ 内部工具 ============
@@ -38,11 +57,12 @@ function pad2(n: number): string {
  * 仅在 buildContext 输出时渲染，存储结构与 role 不变。
  */
 function renderMessageContent(content: string, createdAt?: number | null): string {
-  if (!createdAt || typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) {
-    return content
+  let rendered = content
+  if (createdAt && typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0) {
+    const d = new Date(createdAt)
+    rendered = `[${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}] ${content}`
   }
-  const d = new Date(createdAt)
-  return `[${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}] ${content}`
+  return truncateHistoryMessage(rendered)
 }
 
 // ============ Memory Manager ============
@@ -73,22 +93,37 @@ class MemoryManagerImpl {
       userProfiles[p.key] = p.value
     }
 
-    // 4. 获取最近消息（历史消息渲染 [MM-DD HH:mm] 时间戳前缀，见 renderMessageContent）
-    const recentMessages = cached.recentMessages
-      .slice(-recentLimit * 2)
-      .map(m => ({ role: m.role, content: renderMessageContent(m.content, m.created_at) }))
+    // 4. 获取最近消息：先按时间/ID 从旧到新排序，再取最后 N 轮（2N 条），
+    // 修复旧版直接把数据库 DESC 结果 slice(-N) 导致拿到最老一轮且倒序的问题。
+    const safeRounds = Number.isFinite(recentLimit)
+      ? Math.max(0, Math.floor(recentLimit))
+      : 3
+    const chronological = [...cached.recentMessages].sort((a, b) => {
+      const timeDiff = (a.created_at || 0) - (b.created_at || 0)
+      return timeDiff !== 0 ? timeDiff : (a.id || 0) - (b.id || 0)
+    })
+    const recentWindow = safeRounds === 0 ? [] : chronological.slice(-safeRounds * 2)
+    const recentMessages = recentWindow.map(m => ({
+      role: m.role,
+      content: renderMessageContent(m.content, m.created_at),
+    }))
 
-    // 5. 搜索相关记忆
-    const relatedMemories = this.searchRelatedMemories(userId, currentMessage)
+    // 5. 兼容旧字段：仅在显式传入 currentMessage 时搜索 SQLite 旧记忆；
+    // AI 主链路不再将 relatedMemories 动态塞入 system 前缀。
+    const relatedMemories = currentMessage
+      ? this.searchRelatedMemories(userId, currentMessage)
+      : []
 
-    // 6. 获取摘要
+    // 6. 获取摘要与核心索引（核心索引只读，≤ 4KB，供冻结进静态 system 前缀）
     const conversationSummary = cached.summary?.summary || ''
+    const coreMemoryIndex = markdownStore.getIndexText(userId)
 
     return {
       userProfiles,
       conversationSummary,
       recentMessages,
       relatedMemories,
+      coreMemoryIndex,
     }
   }
 
@@ -102,14 +137,21 @@ class MemoryManagerImpl {
     // 更新缓存中的最近消息
     const cached = memoryCache.get(userId)
     if (cached) {
-      const now = Date.now()
+      // 保证缓存时间戳严格晚于已有消息，避免同毫秒内批量写入导致新消息排序到旧消息之前
+      const latestCached = cached.recentMessages.reduce(
+        (max, message) => Math.max(max, message.created_at || 0),
+        0,
+      )
+      const now = Math.max(Date.now(), latestCached + 1)
       cached.recentMessages.push(
         { id: 0, user_id: userId, role: 'user', content: userMsg, intent: null, created_at: now, processed: 0 },
         { id: 0, user_id: userId, role: 'assistant', content: assistantMsg, intent: null, created_at: now + 1, processed: 0 }
       )
-      // 裁剪到最近20条
-      if (cached.recentMessages.length > 20) {
-        cached.recentMessages = cached.recentMessages.slice(-20)
+      // 裁剪到最近 100 条（缓存排序在 buildContext 中统一按时间正序处理）
+      if (cached.recentMessages.length > MAX_CACHED_RECENT_MESSAGES) {
+        cached.recentMessages = cached.recentMessages
+          .sort((a, b) => (a.created_at || 0) - (b.created_at || 0) || (a.id || 0) - (b.id || 0))
+          .slice(-MAX_CACHED_RECENT_MESSAGES)
       }
       memoryCache.set(userId, cached)
     }
@@ -236,6 +278,13 @@ class MemoryManagerImpl {
   }
 
   /**
+   * 确保用户 Markdown 记忆目录已初始化并完成一次性 SQLite 迁移
+   */
+  ensureMarkdownMemory(userId: string): boolean {
+    return markdownStore.ensureInitialized(userId)
+  }
+
+  /**
    * 使用户缓存失效
    */
   invalidateCache(userId: string): void {
@@ -279,7 +328,7 @@ class MemoryManagerImpl {
    */
   private loadFromDB(userId: string): CachedContext {
     return {
-      recentMessages: store.getRecentMessages(userId, 20),
+      recentMessages: store.getRecentMessages(userId, MAX_CACHED_RECENT_MESSAGES),
       profiles: store.getProfiles(userId),
       summary: store.getSummary(userId) || null,
       timestamp: Date.now(),
@@ -385,6 +434,8 @@ export const memoryManager = {
     getMemoryManager().getMemories(userId, limit),
   clearAll: (userId: string) =>
     getMemoryManager().clearAll(userId),
+  ensureMarkdownMemory: (userId: string) =>
+    getMemoryManager().ensureMarkdownMemory(userId),
   invalidateCache: (userId: string) =>
     getMemoryManager().invalidateCache(userId),
   clearConversation: (userId: string) =>

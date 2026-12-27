@@ -1,5 +1,5 @@
 // src/lib/ai/llm-client.ts
-import type { LLMRequest, LLMResponse } from './types'
+import type { LLMRequest, LLMResponse, LLMUsage } from './types'
 import { logger } from '../logger'
 
 /**
@@ -55,6 +55,45 @@ function sleep(ms: number): Promise<void> {
 interface CallOutcome {
   response: LLMResponse
   retryable: boolean
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  return Math.max(0, Math.floor(value))
+}
+
+interface RawUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  prompt_cache_hit_tokens?: number
+  prompt_cache_miss_tokens?: number
+  prompt_tokens_details?: { cached_tokens?: number }
+}
+
+/** 归一化 OpenAI / DeepSeek 缓存命中字段；无缓存字段时保持旧结构不增加额外键 */
+function parseUsage(raw: RawUsage | undefined): LLMUsage | undefined {
+  if (!raw) return undefined
+  const prompt = nonNegativeInt(raw.prompt_tokens) ?? 0
+  const completion = nonNegativeInt(raw.completion_tokens) ?? 0
+  const openaiCached = nonNegativeInt(raw.prompt_tokens_details?.cached_tokens)
+  const deepseekHit = nonNegativeInt(raw.prompt_cache_hit_tokens)
+  const deepseekMiss = nonNegativeInt(raw.prompt_cache_miss_tokens)
+
+  if (openaiCached === undefined && deepseekHit === undefined && deepseekMiss === undefined) {
+    return { prompt, completion }
+  }
+
+  const cached = openaiCached ?? deepseekHit ?? 0
+  const hit = deepseekHit ?? openaiCached ?? 0
+  const miss = deepseekMiss ?? Math.max(0, prompt - hit)
+  return {
+    prompt,
+    completion,
+    cachedTokens: cached,
+    cached_tokens: cached,
+    cacheHitTokens: hit,
+    cacheMissTokens: miss,
+  }
 }
 
 // ============ 单次调用 ============
@@ -141,7 +180,13 @@ async function callOnce(request: LLMRequest): Promise<CallOutcome> {
         }
         finish_reason?: string
       }>
-      usage?: { prompt_tokens?: number; completion_tokens?: number }
+      usage?: {
+        prompt_tokens?: number
+        completion_tokens?: number
+        prompt_cache_hit_tokens?: number
+        prompt_cache_miss_tokens?: number
+        prompt_tokens_details?: { cached_tokens?: number }
+      }
     }
 
     const choice = data.choices?.[0]
@@ -152,11 +197,24 @@ async function callOnce(request: LLMRequest): Promise<CallOutcome> {
       }
     }
 
+    const usage = parseUsage(data.usage)
+    if (usage?.cachedTokens !== undefined) {
+      const hit = usage.cacheHitTokens ?? usage.cachedTokens ?? 0
+      const miss = usage.cacheMissTokens ?? Math.max(0, usage.prompt - hit)
+      logger.logSystem('llm.usage', {
+        model,
+        promptTokens: usage.prompt,
+        completionTokens: usage.completion,
+        cachedTokens: usage.cachedTokens,
+        promptCacheHitTokens: hit,
+        promptCacheMissTokens: miss,
+        cacheHitRate: usage.prompt > 0 ? Number((hit / usage.prompt).toFixed(4)) : 0,
+      })
+    }
+
     const result: LLMResponse = {
       content: choice.message.content || '',
-      usage: data.usage
-        ? { prompt: data.usage.prompt_tokens || 0, completion: data.usage.completion_tokens || 0 }
-        : undefined,
+      usage,
       finishReason: choice.finish_reason,
     }
 

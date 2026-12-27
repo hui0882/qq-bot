@@ -1,9 +1,14 @@
 // src/lib/ai/index.ts
 import type { AIConfig } from '@/types/napcat'
-import type { ChatMessage, LLMResponse } from './types'
+import type { ChatMessage, LLMResponse, LLMUsage } from './types'
 import { callLLM } from './llm-client'
 import { getUserAIConfig } from '@/lib/db/queries/ai'
-import { buildSystemPrompt } from './prompt'
+import {
+  buildCurrentUserTurn,
+  buildSystemPrompt,
+  CURRENT_TIME_SYSTEM_RULE,
+  MEMORY_SYSTEM_GUIDE,
+} from './prompt'
 import { PROMPT_TOOLS, executeToolCall } from './tools'
 import { extractTextToolCalls } from './tool-call-recovery'
 import { CRON_SYSTEM_PROMPT } from '@/lib/cron/tools'
@@ -15,6 +20,15 @@ export type { LLMResponse }
 
 /** 多步工具调用的执行轮数上限（总计最多 3 次 executeToolCall） */
 const MAX_TOOL_ROUNDS = 3
+
+/**
+ * 在不修改 cron 模块边界的前提下，将旧定时任务说明中的动态时间描述
+ * 归一化为静态约定，确保首条 system 不含 `[系统时间: ...]` 字样且跨轮字节恒定。
+ */
+const STABLE_CRON_SYSTEM_PROMPT = CRON_SYSTEM_PROMPT.replace(
+  /^.*\[系统时间:[^\n]*\n?/gm,
+  '- 当前时间统一由最新一条 user 消息头部提供，系统提示词不包含动态时间。\n',
+)
 
 /** 达到轮数上限后，最后一次生成（不绑定 tools）附带的最小 system 约束 */
 const FINAL_ROUND_SYSTEM_INSTRUCTION =
@@ -56,10 +70,35 @@ function applyTextToolCallRecovery(res: LLMResponse): void {
   }
 }
 
+/** 多轮工具调用 usage 合并（可选缓存字段仅在存在时累计，保持旧响应结构兼容） */
+function mergeLLMUsage(base: LLMUsage | undefined, next: LLMUsage | undefined): LLMUsage | undefined {
+  if (!base) return next
+  if (!next) return base
+  const merged: LLMUsage = {
+    prompt: base.prompt + next.prompt,
+    completion: base.completion + next.completion,
+  }
+  if (base.cachedTokens !== undefined || next.cachedTokens !== undefined) {
+    const cached = (base.cachedTokens || 0) + (next.cachedTokens || 0)
+    merged.cachedTokens = cached
+    merged.cached_tokens = cached
+  }
+  if (base.cacheHitTokens !== undefined || next.cacheHitTokens !== undefined) {
+    merged.cacheHitTokens = (base.cacheHitTokens || 0) + (next.cacheHitTokens || 0)
+  }
+  if (base.cacheMissTokens !== undefined || next.cacheMissTokens !== undefined) {
+    merged.cacheMissTokens = (base.cacheMissTokens || 0) + (next.cacheMissTokens || 0)
+  }
+  return merged
+}
+
 /**
- * AI 管道入口：上下文构建 → 系统提示词 → 模型调用 → 多步工具调用循环（带上限）→ 保存上下文。
+ * AI 管道入口：静态系统前缀组装 → 上下文构建 → 模型调用 → 多步工具调用循环 → 保存上下文。
  *
- * 使用 Memory Manager 构建上下文（用户画像 + 摘要 + 最近消息 + 相关记忆）
+ * Prompt Cache 约定：
+ * - 首条 system 仅包含静态规则、低频变化的稳定用户背景与核心记忆索引（位于末尾）
+ * - 当前时间只附在最新 user 消息头部，绝不进入 system
+ * - 动态相关记忆不再按当前消息注入 system，而由记忆工具结果进入对话尾部
  */
 export async function processAIMessage(
   userId: string | number,
@@ -84,43 +123,49 @@ export async function processAIMessage(
     customSystemPrompt: null,
   }
 
-  // 3. 构建系统提示词（用户自定义 > 全局配置 > 默认值）
+  // 3. 构建静态基础提示词（用户自定义 > 全局配置 > 默认值）
   const basePrompt = config.customSystemPrompt
     ? { role: 'system' as const, content: config.customSystemPrompt }
     : buildSystemPrompt(replyType, globalConfig.systemPrompt)
 
-  // 注入当前系统时间到 system prompt（保持 [系统时间] 在最前、定时任务规则在其后）
-  const systemPrompt = {
-    ...basePrompt,
-    content: basePrompt.content
-      + `\n\n[系统时间: ${new Date().toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}]`
-      + `\n\n${CRON_SYSTEM_PROMPT}`,
-  }
-
-  // 4. 使用 Memory Manager 构建上下文
+  // 4. 使用 Memory Manager 构建上下文：首次进入时初始化 Markdown 记忆并迁移旧 SQLite
   const userIdStr = String(userId)
-  const memoryContext = memoryManager.buildContext(userIdStr, userMessage, 3)
-
-  // 5. 构建 Memory 上下文提示词
-  const memoryPrompt = buildMemoryPrompt(memoryContext)
-
-  // 6. 组装消息列表
-  const messages: ChatMessage[] = [
-    systemPrompt,
-  ]
-
-  // 添加 Memory 上下文（如果有的话）
-  if (memoryPrompt) {
-    messages.push({ role: 'system', content: memoryPrompt })
+  try {
+    await Promise.resolve(memoryManager.ensureMarkdownMemory?.(userIdStr))
+  } catch (err) {
+    logger.logSystem('memory.markdown_init_failed', {
+      userId: userIdStr,
+      error: err instanceof Error ? err.message : String(err),
+    })
   }
 
-  // 添加最近消息作为对话上下文
+  const configuredRounds = Number(config.maxContextRounds)
+  const maxContextRounds = Number.isFinite(configuredRounds) && configuredRounds > 0
+    ? Math.min(100, Math.floor(configuredRounds))
+    : 10
+  // 不把当前消息传给旧 relatedMemories 搜索，避免每轮动态内容进入 system 破坏缓存
+  const memoryContext = memoryManager.buildContext(userIdStr, undefined, maxContextRounds)
+  const coreMemoryIndex = memoryContext.coreMemoryIndex?.trim() || '（暂无核心记忆）'
+
+  // 5. 组装静态首条 system：静态规则 + 低频变化背景 + 末尾冻结的核心记忆索引
+  const stableMemoryBlock = buildStableMemoryBlock(memoryContext, coreMemoryIndex)
+  const systemPrompt: ChatMessage = {
+    role: 'system',
+    content: [
+      basePrompt.content,
+      STABLE_CRON_SYSTEM_PROMPT,
+      CURRENT_TIME_SYSTEM_RULE,
+      MEMORY_SYSTEM_GUIDE,
+      stableMemoryBlock,
+    ].filter(Boolean).join('\n\n'),
+  }
+
+  // 6. 组装消息列表：原样附历史，仅最新 user 消息带当前时间
+  const messages: ChatMessage[] = [systemPrompt]
   for (const msg of memoryContext.recentMessages) {
     messages.push({ role: msg.role as 'user' | 'assistant', content: msg.content })
   }
-
-  // 添加当前用户消息
-  messages.push({ role: 'user', content: userMessage })
+  messages.push({ role: 'user', content: buildCurrentUserTurn(userMessage) })
 
   // 7. 调用 LLM（带工具定义）
   const llmConfig = {
@@ -257,10 +302,7 @@ export async function processAIMessage(
 
     // usage 按轮累计
     if (current.usage) {
-      response.usage = {
-        prompt: (response.usage?.prompt || 0) + current.usage.prompt,
-        completion: (response.usage?.completion || 0) + current.usage.completion,
-      }
+      response.usage = mergeLLMUsage(response.usage, current.usage)
     }
 
     // 每轮响应同样做文本调用恢复（dots 模型可能在任何一轮以文本形式发起调用）
@@ -284,10 +326,7 @@ export async function processAIMessage(
     })
 
     if (summaryResponse.usage) {
-      response.usage = {
-        prompt: (response.usage?.prompt || 0) + summaryResponse.usage.prompt,
-        completion: (response.usage?.completion || 0) + summaryResponse.usage.completion,
-      }
+      response.usage = mergeLLMUsage(response.usage, summaryResponse.usage)
     }
 
     if (!summaryResponse.error && summaryResponse.content) {
@@ -338,34 +377,30 @@ export function friendlyAIErrorMessage(response: { error?: string; rateLimited?:
 }
 
 /**
- * 构建 Memory 上下文提示词
+ * 构建稳定记忆背景块。注意：核心记忆索引必须位于首条 system 最末尾，
+ * 且不包含按当前消息动态召回的 relatedMemories。
  */
-function buildMemoryPrompt(context: {
-  userProfiles: Record<string, string>
-  conversationSummary: string
-  relatedMemories: string[]
-}): string | null {
-  const parts: string[] = []
+function buildStableMemoryBlock(
+  context: {
+    userProfiles: Record<string, string>
+    conversationSummary: string
+    coreMemoryIndex?: string
+  },
+  coreMemoryIndex: string,
+): string {
+  const parts: string[] = ['以下是关于当前用户的稳定背景信息，仅在相关时参考：']
 
-  // 用户画像
   const profileEntries = Object.entries(context.userProfiles)
   if (profileEntries.length > 0) {
     parts.push(`【用户画像】\n${profileEntries.map(([k, v]) => `- ${k}: ${v}`).join('\n')}`)
   }
 
-  // 对话摘要
   if (context.conversationSummary) {
     parts.push(`【近期摘要】\n${context.conversationSummary}`)
   }
 
-  // 相关记忆
-  if (context.relatedMemories.length > 0) {
-    parts.push(`【相关记忆】\n${context.relatedMemories.map(m => `- ${m}`).join('\n')}`)
-  }
-
-  if (parts.length === 0) return null
-
-  return `以下是关于当前用户的背景信息，请在回复时参考：\n\n${parts.join('\n\n')}`
+  parts.push(`【核心记忆索引（MEMORY.md）】\n${coreMemoryIndex}`)
+  return parts.join('\n\n')
 }
 
 /**
