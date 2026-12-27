@@ -26,6 +26,7 @@ import {
   getLogLevelMeta,
   type LogType,
 } from '@/lib/ui/logs'
+import { buildEventsStreamUrl } from '@/lib/events/subscription'
 
 /** 用户手动滚动离开顶部多少 px 后暂停自动跟随 */
 const SCROLL_PAUSE_THRESHOLD = 20
@@ -93,7 +94,7 @@ export function LogViewer({ filter, search = '' }: LogViewerProps) {
         if (!cancelled) setLoading(false)
       })
 
-    const eventSource = new EventSource('/api/events')
+    const eventSource = new EventSource(buildEventsStreamUrl({ topics: ['logs'] }))
     eventSource.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data)

@@ -1,7 +1,7 @@
 // src/app/(authenticated)/dashboard/page.tsx
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   Activity,
@@ -30,6 +30,11 @@ import { Chip } from '@heroui/react'
 import { DashboardCardSkeleton, PageLoading } from '@/components/loading'
 import { cn } from '@/lib/utils'
 import { getChannelLabel, getQqbotStatusView, type StatusTone } from '@/lib/ui/channel'
+import {
+  buildEventsStreamUrl,
+  shouldOpenDashboardEventStream,
+  shouldReloadOnConnectionChange,
+} from '@/lib/events/subscription'
 
 interface ConnectionInfo { status: string; connectedAt: number | null; reconnectCount: number }
 interface LoginInfo { user_id: number; nickname: string }
@@ -154,6 +159,7 @@ export default function DashboardPage() {
   const [channelState, setChannelState] = useState<ChannelState | null>(null)
   const [channelChecked, setChannelChecked] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const lastConnectionStatusRef = useRef<string | null>(null)
 
   const loadChannel = useCallback(async () => {
     try {
@@ -193,30 +199,31 @@ export default function DashboardPage() {
   useEffect(() => {
     let eventSource: EventSource | null = null
     let cancelled = false
+    lastConnectionStatusRef.current = null
 
     const init = async () => {
       const state = await loadChannel()
       if (cancelled) return
       setChannelChecked(true)
       // 默认走 QQ 官方机器人通道，不展示 NapCat 连接状态
-      if (state?.active === 'qqbot') {
-        setLoading(false)
-        return
-      }
-      // 旧 NapCat 面板仅在 active === 'napcat' 时加载数据与订阅事件
-      if (state?.active !== 'napcat') {
+      if (!shouldOpenDashboardEventStream(state?.active)) {
         setLoading(false)
         return
       }
 
-      eventSource = new EventSource('/api/events')
+      // 仅 NapCat 面板订阅轻量连接状态，不接收无关日志广播
+      eventSource = new EventSource(buildEventsStreamUrl({ channel: 'status' }))
       eventSource.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data)
           if (msg.type === 'connection_status') {
+            const nextStatus = typeof msg.data?.status === 'string' ? msg.data.status : null
+            const previousStatus = lastConnectionStatusRef.current
+            lastConnectionStatusRef.current = nextStatus
             setConnInfo(msg.data)
-            if (msg.data?.status === 'connected') loadData()
-            else if (msg.data?.status === 'disconnected' || msg.data?.status === 'error') {
+            if (shouldReloadOnConnectionChange(previousStatus, nextStatus)) {
+              void loadData()
+            } else if (nextStatus === 'disconnected' || nextStatus === 'error') {
               setLoading(false)
               setApiError('WebSocket 未连接 — 请检查连接配置')
             }

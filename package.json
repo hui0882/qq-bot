@@ -9,6 +9,7 @@
     "dev": "next dev -p 8090",
     "build": "next build",
     "start": "next start -p 8090",
+    "start:prod": "bun run build && bun run start",
     "lint": "next lint",
     "db:migrate": "bunx tsx src/lib/db/migrate.ts",
     "test": "vitest run",

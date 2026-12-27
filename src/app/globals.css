@@ -7,6 +7,10 @@
    ========================================================================== */
 
 :root {
+  /* 使用本地系统字体，避免构建阶段访问 Google Fonts 外网 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
   /* 更柔和的圆角与表单圆角 */
   --radius: 0.625rem;
   --field-radius: 1rem;
@@ -40,6 +44,7 @@
   }
 
   body {
+    font-family: var(--font-sans);
     font-feature-settings: "rlig" 1, "calt" 1;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
