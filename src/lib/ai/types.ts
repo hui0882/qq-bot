@@ -65,6 +65,8 @@ export interface LLMRequest {
   }
   /** 可选的工具定义 */
   tools?: ToolDefinition[]
+  /** 外部中止信号（定时任务执行超时等） */
+  signal?: AbortSignal
 }
 
 export interface LLMResponse {
@@ -74,6 +76,8 @@ export interface LLMResponse {
   error?: string
   /** 限流标记：重试耗尽时最后一次错误为 HTTP 429 时为 true，调用方据此展示友好文案 */
   rateLimited?: boolean
+  /** 外部 AbortSignal 中止 */
+  aborted?: boolean
   /** LLM 返回的原始工具调用 */
   toolCalls?: ToolCallMessage[]
   /** 工具执行结果（用于日志和回复） */

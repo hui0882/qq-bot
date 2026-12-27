@@ -529,27 +529,27 @@ describe('processAIMessage 多步工具循环与空回复兜底', () => {
     expect(call3.messages[0].role).toBe('system')
   })
 
-  it('轮数上限：模型持续返回调用时最多执行 3 次后终止，最终回复来自兜底而非工具结果原文', async () => {
+  it('轮数上限：模型持续返回调用时最多执行 6 次后终止，最终回复来自兜底而非工具结果原文', async () => {
     // 所有轮次（含上限后的最后一次生成与空内容兜底总结）都返回调用文本
     mockCallLLM.mockResolvedValue({ content: dotsCall() })
     mockExecuteToolCall.mockResolvedValue({ success: true, message: '✅ 已删除 2 个任务（工具结果原文）' })
 
     const response = await processAIMessage(42, '把任务都删掉', 'text', globalConfig)
 
-    // 最多 3 次 executeToolCall
-    expect(mockExecuteToolCall).toHaveBeenCalledTimes(3)
+    // 最多 6 次 executeToolCall
+    expect(mockExecuteToolCall).toHaveBeenCalledTimes(6)
 
-    // callLLM：初始 1 + 每轮回传 3 + 空内容兜底总结 1 = 5
-    expect(mockCallLLM).toHaveBeenCalledTimes(5)
+    // callLLM：初始 1 + 5 次工具回传 + 上限后的无工具生成 1 + 空内容兜底总结 1 = 8
+    expect(mockCallLLM).toHaveBeenCalledTimes(8)
 
-    // 第 4 次（上限后的最后一次生成）：不绑定 tools，且带 system 约束指令
-    const cappedCall = mockCallLLM.mock.calls[3][0]
+    // 第 7 次（上限后的最后一次生成）：不绑定 tools，且带 system 约束指令
+    const cappedCall = mockCallLLM.mock.calls[6][0]
     expect(cappedCall.tools).toBeUndefined()
     expect(cappedCall.messages.some((m: { role: string; content: string }) =>
       m.role === 'system' && m.content.includes('禁止'))).toBe(true)
 
-    // 第 5 次（空内容兜底总结）：同样不绑定 tools，带总结指令
-    const summaryCall = mockCallLLM.mock.calls[4][0]
+    // 第 8 次（空内容兜底总结）：同样不绑定 tools，带总结指令
+    const summaryCall = mockCallLLM.mock.calls[7][0]
     expect(summaryCall.tools).toBeUndefined()
     expect(summaryCall.messages.some((m: { role: string; content: string }) =>
       m.role === 'system' && m.content.includes('总结'))).toBe(true)

@@ -15,6 +15,10 @@ export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
   let last: CallOutcome = { response: { content: '' }, retryable: false }
 
   for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
+    if (request.signal?.aborted) {
+      return { content: '', error: '请求已中止', aborted: true }
+    }
+
     if (attempt > 0) {
       const delay = RETRY_DELAYS[attempt - 1] + Math.floor(Math.random() * JITTER_MAX)
       logger.logSystem('llm.retry', {
@@ -22,11 +26,18 @@ export async function callLLM(request: LLMRequest): Promise<LLMResponse> {
         error: last.response.error,
         nextDelayMs: delay,
       })
-      await sleep(delay)
+      try {
+        await sleep(delay, request.signal)
+      } catch {
+        return { content: '', error: '请求已中止', aborted: true }
+      }
     }
 
     last = await callOnce(request)
 
+    if (request.signal?.aborted) {
+      return { ...last.response, error: '请求已中止', aborted: true }
+    }
     if (!last.response.error) return last.response
     if (!last.retryable) return last.response
   }
@@ -42,8 +53,23 @@ const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]
 /** 每次退避附加的随机抖动上限（毫秒） */
 const JITTER_MAX = 500
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms))
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('请求已中止'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('请求已中止'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /**
@@ -131,6 +157,11 @@ async function callOnce(request: LLMRequest): Promise<CallOutcome> {
     body.tools = tools
   }
 
+  const timeoutSignal = AbortSignal.timeout(60000)
+  const fetchSignal = request.signal
+    ? AbortSignal.any([request.signal, timeoutSignal])
+    : timeoutSignal
+
   try {
     const response = await fetch(url, {
       method: 'POST',
@@ -139,7 +170,7 @@ async function callOnce(request: LLMRequest): Promise<CallOutcome> {
         'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60000), // 60s 超时（工具调用可能需要更长时间）
+      signal: fetchSignal,
     })
 
     if (!response.ok) {
@@ -226,8 +257,10 @@ async function callOnce(request: LLMRequest): Promise<CallOutcome> {
     return { response: result, retryable: false }
   } catch (err) {
     const message = err instanceof Error ? err.message : '未知错误'
-    // 区分超时和其他错误（网络错误、超时均可重试）
-    if (message.includes('timeout') || message.includes('TimeoutError')) {
+    if (request.signal?.aborted) {
+      return { response: { content: '', error: '请求已中止', aborted: true }, retryable: false }
+    }
+    if (message.includes('timeout') || message.includes('TimeoutError') || message.includes('aborted')) {
       return { response: { content: '', error: '请求超时（60s）' }, retryable: true }
     }
     return { response: { content: '', error: `请求失败: ${message}` }, retryable: true }

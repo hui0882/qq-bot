@@ -1,46 +1,61 @@
 /**
- * 定时任务引擎 - 执行后收尾流程（finalize）
+ * 定时任务引擎 - 执行后收尾流程（v2）
  *
- * 引擎每条 Execution 结束（成功或失败）后统一执行的收尾：
- * 1. markSuccess / markFailed 写 task_executions 终态
- * 2. 同步回 cron_tasks：last_run_at / last_run_status / last_run_error / run_count+1
- * 3. 从 DB 重读任务行；任务已删除 → 只保留 1~2 的结果，跳过后续
- * 4. 计算下一条 Execution（scheduleNextExecution），并把 next_run_at 同步回 cron_tasks
- * 5. 终态判定：oneTime 成功 → completed；oneTime 失败 → expired；interval 无下一条（endTime）→ expired
- * 6. 失败主动告知：给属主发友好消息（429 → 使用人数较多文案），日志 cron.failure_notify，
- *    cron.execution_failed 带 notified 字段
- *
- * 手动"立即执行"（opts.manualRun）只做 1~3：不改任务状态、不改调度、不推送。
+ * 1. 可重试失败：同一 Execution 原子写回 pending + 指数退避，M 次后终态失败
+ * 2. 终态写回：success/failed + duration + 结构化 error
+ * 3. 同步 cron_tasks：last_run_* / run_count / next_run_at
+ * 4. 由 max(lastExec.scheduledAt, now) 快进下一条 Execution
+ * 5. oneTime 成功 completed / 失败 expired；interval 到达 endTime expired
+ * 6. 终态失败通知：与主通道同通道且通道不可用时明确跳过，不反复撞坏通道
+ * 7. manualRun=true 仅同步统计，不改状态/调度/不通知
  */
 
-import type { Task, TaskExecution, ExecutionResult } from './types'
-import { markSuccess, markFailed, scheduleNextExecution, getExecution } from './processor'
+import type { Task, TaskExecution, ExecutionResult, ExecutionErrorInfo } from './types'
+import {
+  markSuccess,
+  markFailed,
+  markRetryPending,
+  scheduleNextExecution,
+  getExecution,
+} from './processor'
 import { updateTask, updateTaskRunResult, incrementRunCount } from '../store'
 import { rowToEngineTask } from './row-to-task'
+import { resolveRouteForTask, resolveRouteForExecution, classifyExecutionError } from './route'
 import { db } from '../../db'
 import { logger } from '../../logger'
-import { configManager } from '../../config'
 import { sendText } from '../../channel/sender'
-import { resolveEffectiveChannel } from '../../channel/policy'
 
-/** 收尾选项 */
 export interface FinalizeOptions {
-  /**
-   * 手动立即执行（run 路由传入）：
-   * 仅同步 last_run_* 与 run_count，不改任务状态、不改调度、不推送失败通知
-   */
+  /** 手动立即执行：仅同步 last_run_* 与 run_count，不改任务状态、不改调度、不推送 */
   manualRun?: boolean
 }
 
-/**
- * 执行后收尾
- *
- * @param task       - 任务定义（调用方提供的缓存；收尾内部以 DB 重读的最新定义为准）
- * @param exec       - 已执行完的执行记录
- * @param result     - 执行结果
- * @param maxRetries - 下一条 Execution 的最大重试次数
- * @param opts       - 收尾选项（manualRun 语义见上）
- */
+const RETRY_BASE_DELAY_MS = 2_000
+const RETRY_MAX_DELAY_MS = 60_000
+
+/** 指数退避延迟（第 1 次失败 2s，第 2 次 4s，...，上限 60s） */
+export function computeRetryDelayMs(attempts: number): number {
+  const exponent = Math.max(0, attempts - 1)
+  return Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** exponent)
+}
+
+function toErrorInfo(result: ExecutionResult): ExecutionErrorInfo {
+  const code = result.status === 'timeout'
+    ? 'EXECUTION_TIMEOUT'
+    : result.rateLimited
+      ? 'RATE_LIMITED'
+      : result.retryable
+        ? 'RETRYABLE_ERROR'
+        : 'EXECUTION_FAILED'
+  return {
+    code,
+    message: result.error || '未知错误',
+    ...(result.retryable !== undefined ? { retryable: result.retryable } : {}),
+    ...(result.rateLimited ? { rateLimited: true } : {}),
+    ...(result.channelUnavailable ? { channelUnavailable: true } : {}),
+  }
+}
+
 export async function finalizeExecution(
   task: Task,
   exec: TaskExecution,
@@ -49,11 +64,54 @@ export async function finalizeExecution(
   opts: FinalizeOptions = {},
 ): Promise<void> {
   const isFailed = result.status !== 'success'
+  const attempts = result.attempts || Math.max(1, exec.attempts + 1)
+  const errorInfo = toErrorInfo(result)
 
-  // 1. 写执行记录终态（仅 running 记录可写；changes=0 说明终态已被其他实例改写，保留原状）
+  // 1. 可重试错误：同一执行记录写回 pending 并按退避策略重排
+  if (isFailed && !opts.manualRun && result.retryable && !result.channelUnavailable) {
+    const retryLimit = exec.maxRetries ?? maxRetries
+    if (attempts <= retryLimit) {
+      const delay = computeRetryDelayMs(attempts)
+      const nextAttemptAt = Date.now() + delay
+      const requeued = markRetryPending(
+        exec.id,
+        errorInfo,
+        attempts,
+        nextAttemptAt,
+        result.duration,
+        errorInfo.code,
+      )
+      if (requeued) {
+        updateTaskRunResult(exec.taskId, result.status, result.error)
+        updateTask(exec.taskId, { nextRunAt: nextAttemptAt })
+        logger.logSystem('cron.retry_scheduled', {
+          executionId: exec.id,
+          taskId: exec.taskId,
+          taskName: exec.taskName,
+          attempts,
+          maxRetries: retryLimit,
+          delay,
+          nextAttemptAt,
+          error: result.error,
+          rateLimited: result.rateLimited || undefined,
+        })
+        return
+      }
+      logger.logSystem('cron.finalize_status_conflict', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        taskName: exec.taskName,
+        expected: 'running',
+        outcome: 'pending(retry)',
+      })
+      return
+    }
+  }
+
+  // 2. 写执行记录终态
   const terminalWritten = !isFailed
-    ? markSuccess(exec.id, result.result || '', result.duration)
-    : markFailed(exec.id, result.error || '未知错误', result.attempts)
+    ? markSuccess(exec.id, result.result || '', result.duration, result.silent)
+    : markFailed(exec.id, errorInfo, attempts, result.duration, errorInfo.code)
 
   if (!terminalWritten) {
     logger.logSystem('cron.finalize_status_conflict', {
@@ -65,11 +123,10 @@ export async function finalizeExecution(
     })
   }
 
-  // 2. 同步回 cron_tasks：last_run_* + run_count+1
+  // 3. 同步 cron_tasks 统计（runCount 只统计最终完成的一次调度）
   updateTaskRunResult(exec.taskId, result.status, result.error)
   incrementRunCount(exec.taskId)
 
-  // 3. 从 DB 重读任务行；任务已删除 → 只保留执行记录，跳过后续
   const row = db.prepare('SELECT * FROM cron_tasks WHERE id = ?').get(exec.taskId) as
     | Parameters<typeof rowToEngineTask>[0]
     | undefined
@@ -80,7 +137,7 @@ export async function finalizeExecution(
       taskId: exec.taskId,
       taskName: exec.taskName,
       duration: result.duration,
-      attempts: result.attempts,
+      attempts,
       error: isFailed ? result.error : undefined,
       notified: false,
       taskDeleted: true,
@@ -90,10 +147,11 @@ export async function finalizeExecution(
 
   const latest = rowToEngineTask(row)
 
-  // 4. 计算下一条 Execution 并把 next_run_at 同步回 cron_tasks（手动执行跳过）
+  // 4. 计算下一条 Execution（手动执行跳过）
   let hasNewNext = false
   if (!opts.manualRun) {
-    const nextExecId = scheduleNextExecution(latest, exec, maxRetries)
+    const nextMaxRetries = exec.maxRetries ?? maxRetries
+    const nextExecId = scheduleNextExecution(latest, exec, nextMaxRetries)
     const nextRunAt = nextExecId ? (getExecution(nextExecId)?.scheduledAt ?? null) : null
     updateTask(latest.id, { nextRunAt })
     hasNewNext = nextRunAt !== null
@@ -101,15 +159,13 @@ export async function finalizeExecution(
 
   // 5. 终态判定（手动执行跳过）
   if (!opts.manualRun) {
-    const isOneTime = latest.schedule.type === 'oneTime'
-    if (isOneTime) {
+    if (latest.schedule.type === 'oneTime') {
       if (!isFailed) {
         updateTask(latest.id, { status: 'completed' })
         logger.logSystem('cron.task_completed', {
           taskId: latest.id,
           taskName: latest.name,
           userId: latest.userId,
-          reason: 'one_time_success',
         })
       } else {
         updateTask(latest.id, { status: 'expired' })
@@ -121,7 +177,6 @@ export async function finalizeExecution(
         })
       }
     } else if (latest.schedule.type === 'interval' && !hasNewNext) {
-      // interval 无下一条：到达 endTime
       updateTask(latest.id, { status: 'expired' })
       logger.logSystem('cron.task_expired', {
         taskId: latest.id,
@@ -130,40 +185,30 @@ export async function finalizeExecution(
         reason: 'end_time',
       })
     }
-    // cron 类型无终态（持续循环）
   }
 
-  // 6. 失败主动告知（手动执行、任务已删除、已暂停时跳过）
+  // 6. 终态失败通知
   let notified = false
   if (!opts.manualRun && isFailed && latest.enabled) {
     notified = await notifyTaskFailure(latest, exec, result)
   }
 
-  // 7. 执行结果日志（失败带 notified 字段）
+  // 7. 结果日志
   logger.logSystem(isFailed ? 'cron.execution_failed' : 'cron.execution_success', {
     executionId: exec.id,
     taskId: exec.taskId,
     taskName: exec.taskName,
     userId: exec.userId,
     duration: result.duration,
-    attempts: result.attempts,
+    attempts,
     error: isFailed ? result.error : undefined,
     rateLimited: isFailed ? (result.rateLimited || undefined) : undefined,
+    mode: result.mode || exec.mode || 'agent',
+    silent: result.silent,
     notified,
   })
 }
 
-/**
- * 失败主动告知
- *
- * 通过 NapCat 给任务属主发私聊消息：
- * - 429 类失败 → 「当前使用人数较多，请稍后再试」
- * - 其他失败 → 简要原因（错误截断 100 字）
- *
- * 发送成功/失败均记录 cron.failure_notify 日志。
- *
- * @returns 是否发送成功
- */
 async function notifyTaskFailure(
   task: Task,
   exec: TaskExecution,
@@ -173,6 +218,8 @@ async function notifyTaskFailure(
     ? '当前使用人数较多，请稍后再试'
     : truncate(result.error || '未知错误', 100)
   const text = `当前定时任务「${task.name}」执行失败：${reason}`
+  const mainRoute = resolveRouteForExecution(exec)
+  const notifyRoute = resolveRouteForTask(task)
 
   const logBase = {
     taskId: task.id,
@@ -180,30 +227,41 @@ async function notifyTaskFailure(
     userId: task.userId,
     executionId: exec.id,
     rateLimited: result.rateLimited || undefined,
+    channel: notifyRoute.channel,
   }
 
-  try {
-    const channel = resolveEffectiveChannel(configManager.getConfig())
-    const result = await sendText(channel, { scene: 'private', userId: task.userId }, text)
-    const ok = result.ok
-    logger.logSystem('cron.failure_notify', {
-      ...logBase,
-      channel,
-      success: ok,
-      error: ok ? undefined : result.message,
-    })
-    return ok
-  } catch (err) {
+  // 主通道与通知通道一致且已明确不可用：不反复调用损坏通道
+  if (result.channelUnavailable && mainRoute.channel === notifyRoute.channel) {
     logger.logSystem('cron.failure_notify', {
       ...logBase,
       success: false,
-      error: err instanceof Error ? err.message : String(err),
+      skipped: true,
+      reason: 'same_channel_disconnected',
+    })
+    return false
+  }
+
+  try {
+    const outcome = await sendText(notifyRoute.channel, notifyRoute.target, text)
+    logger.logSystem('cron.failure_notify', {
+      ...logBase,
+      success: outcome.ok,
+      error: outcome.ok ? undefined : outcome.message,
+      channelUnavailable: outcome.ok ? undefined : classifyExecutionError(outcome.message).channelUnavailable || undefined,
+    })
+    return outcome.ok
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.logSystem('cron.failure_notify', {
+      ...logBase,
+      success: false,
+      error: message,
+      channelUnavailable: classifyExecutionError(message).channelUnavailable || undefined,
     })
     return false
   }
 }
 
-/** 截断字符串，超长时以「...」结尾 */
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text
   return `${text.slice(0, max)}...`

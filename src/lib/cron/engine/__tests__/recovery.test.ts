@@ -326,8 +326,14 @@ describe('recover（宕机恢复）', () => {
     expect(result.handledMissed).toBe(0)
     expect(result.skipped).toBe(0)
     expect(result.buffered).toBe(0)
-    // markFailed 参数：(error, attempts, completedAt, id)
-    expect(mockRun).toHaveBeenCalledWith('引擎宕机导致执行中断', 1, expect.any(Number), 'exec-running')
+    // markFailed 参数：结构化 error、duration、attempts、completedAt、id
+    expect(mockRun).toHaveBeenCalledWith(
+      expect.stringContaining('RECOVERED_RUNNING'),
+      expect.any(Number),
+      1,
+      expect.any(Number),
+      'exec-running',
+    )
   })
 
   it('TC-ENGINE-007: interval 任务 missed pending（skip 策略）→ 原记录 skipped + 生成新 pending', () => {
@@ -343,8 +349,8 @@ describe('recover（宕机恢复）', () => {
     mockAll.mockReturnValueOnce([]).mockReturnValueOnce([missedRow])
 
     const task = makeTask({ id: 'task-interval', schedule: { type: 'interval', interval: 300 } })
-    // 恢复后 fillBuffer：isTaskActiveInDb 活跃 + findPendingByTask 返回新生成的 pending → 直接复用入堆
-    const expectedNext = Math.floor(scheduledAt / 1000) * 1000 + 300_000
+    // 快进基准 = max(scheduledAt, now)，新 pending 在未来 now + interval
+    const expectedNext = (Math.floor(Date.now() / 1000) + 300) * 1000
     mockGet.mockReturnValueOnce(ACTIVE_TASK_ROW)
     mockGet.mockReturnValueOnce(
       makeExecutionRow({
@@ -361,10 +367,14 @@ describe('recover（宕机恢复）', () => {
     expect(result.recoveredRunning).toBe(0)
     expect(result.handledMissed).toBe(1)
     expect(result.skipped).toBe(0)
-    // 原 missed 执行被标记 skipped：markSkipped 参数 (completedAt, id)
-    expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-missed')
-    // 新 pending Execution 的 scheduled_at = 上一条计划时间（按秒对齐）+ interval
-    const insert = mockRun.mock.calls.find((call) => call.length === 18)
+    // 原 missed 执行被条件更新为 skipped：pending → skipped
+    expect(mockRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.stringContaining('"code":"SKIPPED"'),
+      'exec-missed',
+    )
+    // 新 pending Execution 快进到未来最近一次计划时刻（now + interval）
+    const insert = mockRun.mock.calls.find((call) => call.length === 24)
     expect(insert).toBeDefined()
     expect(insert![3]).toBe(expectedNext)
     // 缓冲填充：复用新 pending 入堆
@@ -400,7 +410,11 @@ describe('recover（宕机恢复）', () => {
     // 单次任务错过即终局：不补排新执行
     expect(result.handledMissed).toBe(0)
     expect(result.skipped).toBe(1)
-    expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-onetime')
+    expect(mockRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.stringContaining('"code":"SKIPPED"'),
+      'exec-onetime',
+    )
     // 回写任务终态（Spec 4.2）：updateTask → UPDATE cron_tasks SET status='expired'
     expect(mockRun).toHaveBeenCalledWith('expired', expect.any(Number), 'task-once')
     // 全程只有 markSkipped + 任务终态回写两次写库，无新 Execution INSERT
@@ -463,8 +477,12 @@ describe('recover - 宽限窗口与 running 保护（TC-ENGINE-009 ~ 011）', ()
 
     expect(result.skipped).toBe(1)
     expect(result.graceKept).toBe(0)
-    // markSkipped(completedAt, id) + 任务终态回写('expired', now, taskId)
-    expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'exec-stale')
+    // markSkipped(pending→skipped) + 任务终态回写('expired', now, taskId)
+    expect(mockRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.stringContaining('"code":"SKIPPED"'),
+      'exec-stale',
+    )
     expect(mockRun).toHaveBeenCalledWith('expired', expect.any(Number), 'task-stale')
     expect(buffer.size).toBe(0)
   })
@@ -506,7 +524,13 @@ describe('recover - 宽限窗口与 running 保护（TC-ENGINE-009 ~ 011）', ()
     const result = recover(buffer, [], 'skip', { runningTimeoutMs: 60_000 })
 
     expect(result.recoveredRunning).toBe(1)
-    expect(mockRun).toHaveBeenCalledWith('引擎宕机导致执行中断', 1, expect.any(Number), 'exec-stale-run')
+    expect(mockRun).toHaveBeenCalledWith(
+      expect.stringContaining('RECOVERED_RUNNING'),
+      expect.any(Number),
+      1,
+      expect.any(Number),
+      'exec-stale-run',
+    )
   })
 })
 
@@ -554,8 +578,8 @@ describe('已删除/终态任务防护（TC-ENGINE-012）', () => {
     const ok = pushTaskToBuffer(buffer, task)
 
     expect(ok).toBe(true)
-    // createExecutionFromTask 的 INSERT 共 10 个绑定参数
-    const insert = mockRun.mock.calls.find((call) => call.length === 10)
+    // createExecution 的 INSERT 共 24 个绑定参数
+    const insert = mockRun.mock.calls.find((call) => call.length === 24)
     expect(insert).toBeDefined()
     // scheduled_at 对齐整分（毫秒数能被 60000 整除）
     expect(insert![3] % 60_000).toBe(0)

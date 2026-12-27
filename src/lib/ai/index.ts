@@ -1,6 +1,6 @@
 // src/lib/ai/index.ts
 import type { AIConfig } from '@/types/napcat'
-import type { ChatMessage, LLMResponse, LLMUsage } from './types'
+import type { ChatMessage, LLMResponse } from './types'
 import { callLLM } from './llm-client'
 import { getUserAIConfig } from '@/lib/db/queries/ai'
 import {
@@ -11,15 +11,13 @@ import {
 } from './prompt'
 import { PROMPT_TOOLS, executeToolCall } from './tools'
 import { extractTextToolCalls } from './tool-call-recovery'
+import { mergeLLMUsage, runToolLoop } from './tool-loop'
 import { CRON_SYSTEM_PROMPT } from '@/lib/cron/tools'
 import { SCHOOL_TOOLS } from '@/lib/school/tools'
 import { logger } from '@/lib/logger'
 import { memoryManager } from '@/lib/memory'
 
 export type { LLMResponse }
-
-/** 多步工具调用的执行轮数上限（总计最多 3 次 executeToolCall） */
-const MAX_TOOL_ROUNDS = 3
 
 /**
  * 在不修改 cron 模块边界的前提下，将旧定时任务说明中的动态时间描述
@@ -30,10 +28,6 @@ const STABLE_CRON_SYSTEM_PROMPT = CRON_SYSTEM_PROMPT.replace(
   '- 当前时间统一由最新一条 user 消息头部提供，系统提示词不包含动态时间。\n',
 )
 
-/** 达到轮数上限后，最后一次生成（不绑定 tools）附带的最小 system 约束 */
-const FINAL_ROUND_SYSTEM_INSTRUCTION =
-  '工具调用轮次已达上限，不要再发起任何工具调用。请基于以上工具执行结果，用自然语言向用户做简短总结，禁止输出任何函数调用或 XML 格式文本。'
-
 /** 空 content 兜底总结调用（无工具）的 system 指令 */
 const SUMMARY_SYSTEM_INSTRUCTION =
   '请用一两句话向用户总结刚才的工具执行结果，不要输出任何函数调用或 XML 格式文本。'
@@ -41,56 +35,6 @@ const SUMMARY_SYSTEM_INSTRUCTION =
 /** 总结调用仍失败/为空时的简短兜底文案（按最后一条工具结果成败区分），绝不回显工具结果原文 */
 const TOOL_SUCCESS_FALLBACK = '操作已完成。'
 const TOOL_FAILURE_FALLBACK = '操作未能完成，请稍后再试。'
-
-/**
- * 文本工具调用恢复：部分模型（如 dots3-note-prev）不返回原生 tool_calls，
- * 而是把调用以 <dots_function_call> 文本块输出在 content 中。
- * 从 content 恢复出 toolCalls 后走原生工具调用路径，防止调用文本泄露给用户；
- * 解析失败的调用块同样从 content 剥离（宁可不执行也不能泄露）。
- * 多步工具循环中的每一轮 LLM 响应都需执行该恢复。
- */
-function applyTextToolCallRecovery(res: LLMResponse): void {
-  if (res.error || (res.toolCalls && res.toolCalls.length > 0) || !res.content) {
-    return
-  }
-  const recovery = extractTextToolCalls(res.content)
-  if (recovery.toolCalls.length > 0) {
-    res.content = recovery.cleanedContent
-    res.toolCalls = recovery.toolCalls.map(tc => ({
-      id: tc.id,
-      type: 'function' as const,
-      function: {
-        name: tc.name,
-        arguments: JSON.stringify(tc.arguments),
-      },
-    }))
-  } else if (recovery.cleanedContent !== res.content) {
-    // 只有解析失败的调用块：剥不掉执行，但绝不能把原始调用文本发给用户
-    res.content = recovery.cleanedContent
-  }
-}
-
-/** 多轮工具调用 usage 合并（可选缓存字段仅在存在时累计，保持旧响应结构兼容） */
-function mergeLLMUsage(base: LLMUsage | undefined, next: LLMUsage | undefined): LLMUsage | undefined {
-  if (!base) return next
-  if (!next) return base
-  const merged: LLMUsage = {
-    prompt: base.prompt + next.prompt,
-    completion: base.completion + next.completion,
-  }
-  if (base.cachedTokens !== undefined || next.cachedTokens !== undefined) {
-    const cached = (base.cachedTokens || 0) + (next.cachedTokens || 0)
-    merged.cachedTokens = cached
-    merged.cached_tokens = cached
-  }
-  if (base.cacheHitTokens !== undefined || next.cacheHitTokens !== undefined) {
-    merged.cacheHitTokens = (base.cacheHitTokens || 0) + (next.cacheHitTokens || 0)
-  }
-  if (base.cacheMissTokens !== undefined || next.cacheMissTokens !== undefined) {
-    merged.cacheMissTokens = (base.cacheMissTokens || 0) + (next.cacheMissTokens || 0)
-  }
-  return merged
-}
 
 /**
  * AI 管道入口：静态系统前缀组装 → 上下文构建 → 模型调用 → 多步工具调用循环 → 保存上下文。
@@ -191,131 +135,28 @@ export async function processAIMessage(
   }
 
   // 9. 处理工具调用（多步循环）
-  // 9.0 首轮文本工具调用恢复，随后进入循环：
-  // 工具结果回传 LLM 时绑定与第一轮相同的工具定义，模型可继续发起调用
-  // （原生 toolCalls 或经文本恢复的均可），循环直到响应为不含工具调用的
-  // 正常文本，或达到 MAX_TOOL_ROUNDS 上限。
-  applyTextToolCallRecovery(response)
+  // 抽离为可复用 runToolLoop：MAX_TOOL_ROUNDS=6，同一轮多个 toolCalls 顺序全执行、
+  // 坏 JSON 明确报错、告警/部分失败附结构化状态；聊天与 cron agent 共用同一实现。
+  const loopResult = await runToolLoop({
+    userId,
+    messages,
+    llmConfig,
+    tools,
+    executeTool: executeToolCall,
+    initialResponse: response,
+  })
 
-  // 循环状态：loopMessages 逐轮累积 assistant(tool_calls) + tool(result)；
-  // current 为当前轮的 LLM 响应（首轮与 response 为同一对象，之后每轮更新）
-  let loopMessages: ChatMessage[] = messages
-  let current: LLMResponse = response
-  let toolExecCount = 0
-  let lastToolResult: { tool: string; success: boolean; message: string } | null = null
+  const toolExecCount = loopResult.toolExecCount
+  const lastToolResult = loopResult.lastToolResult
+  const loopMessages = loopResult.messages
 
-  while (
-    !current.error
-    && current.toolCalls && current.toolCalls.length > 0
-    && toolExecCount < MAX_TOOL_ROUNDS
-  ) {
-    const toolCall = current.toolCalls[0] // 每轮取第一个工具调用执行
-
-    // 特殊处理 reply_in_parts 工具：不执行工具，直接返回 first_response（短路退出循环）
-    if (toolCall.function.name === 'reply_in_parts') {
-      let args: Record<string, unknown> = {}
-      try {
-        args = JSON.parse(toolCall.function.arguments)
-      } catch { /* 忽略解析错误 */ }
-      const firstResponse = args.first_response as string
-      if (firstResponse) {
-        current.toolResult = {
-          tool: 'reply_in_parts',
-          success: true,
-          message: firstResponse,
-        }
-        // 标记这是一个分段回复，first_response 在 toolResult.message 中
-        current._isSplitReply = true
-        current._firstResponse = firstResponse
-      }
-      break
-    }
-
-    let args: Record<string, unknown> = {}
-    try {
-      args = JSON.parse(toolCall.function.arguments)
-    } catch { /* 忽略解析错误 */ }
-
-    // 记录工具调用开始日志
-    const toolStartTime = Date.now()
-    logger.logTool({
-      action: 'tool_call_start',
-      userId,
-      tool: toolCall.function.name,
-      args,
-      toolCallId: toolCall.id,
-    })
-
-    const toolResult = await executeToolCall(userId, toolCall.function.name, args)
-    const toolDuration = Date.now() - toolStartTime
-
-    // 记录工具调用完成日志
-    logger.logTool({
-      action: 'tool_call_end',
-      userId,
-      tool: toolCall.function.name,
-      args,
-      toolCallId: toolCall.id,
-      success: toolResult.success,
-      resultMessage: toolResult.message,
-      duration: toolDuration,
-    })
-
-    toolExecCount++
-    lastToolResult = {
-      tool: toolCall.function.name,
-      ...toolResult,
-    }
-    current.toolResult = lastToolResult
-
-    // OpenAI 格式：assistant(tool_calls) + 每个调用 id 一条 tool 结果消息。
-    // 本轮只执行第一个调用（与既有行为一致）；同轮其余调用如实标注未执行，
-    // 保证 tool_calls 与 tool 消息一一配对。
-    loopMessages = [
-      ...loopMessages,
-      {
-        role: 'assistant',
-        content: current.content || '',
-        tool_calls: current.toolCalls,
-      },
-      ...current.toolCalls.map((tc): ChatMessage => ({
-        role: 'tool',
-        content: tc.id === toolCall.id
-          ? toolResult.message
-          : '该调用本轮未执行，如需执行请在下一轮重新发起。',
-        tool_call_id: tc.id,
-      })),
-    ]
-
-    // 工具结果回传 LLM：绑定与第一轮相同的工具定义，模型可继续发起调用；
-    // 达到轮数上限后的最后一次生成不绑定 tools，并以 system 指令约束只输出自然语言总结。
-    const reachedCap = toolExecCount >= MAX_TOOL_ROUNDS
-    const nextMessages: ChatMessage[] = reachedCap
-      ? [...loopMessages, { role: 'system' as const, content: FINAL_ROUND_SYSTEM_INSTRUCTION }]
-      : loopMessages
-
-    current = await callLLM({
-      messages: nextMessages,
-      config: llmConfig,
-      tools: reachedCap ? undefined : tools,
-    })
-
-    // usage 按轮累计
-    if (current.usage) {
-      response.usage = mergeLLMUsage(response.usage, current.usage)
-    }
-
-    // 每轮响应同样做文本调用恢复（dots 模型可能在任何一轮以文本形式发起调用）
-    applyTextToolCallRecovery(current)
-  }
-
-  // 回写最终结果（循环后 current 可能已是新一轮的响应对象；
-  // 最后一次执行的工具结果用 lastToolResult 显式跟踪，避免被最终纯文本轮覆盖丢失）
-  response.content = current.content || ''
-  response.toolResult = lastToolResult ?? current.toolResult ?? response.toolResult
-  if (current._isSplitReply) {
+  // 保留首轮错误字段语义：后续补轮失败时仍按最后一次工具结果给用户兜底文案
+  response.content = loopResult.response.content || ''
+  response.usage = loopResult.usage
+  response.toolResult = lastToolResult ?? loopResult.response.toolResult ?? response.toolResult
+  if (loopResult.isSplitReply) {
     response._isSplitReply = true
-    response._firstResponse = current._firstResponse
+    response._firstResponse = loopResult.firstResponse
   }
 
   // 9.5 空 content 兜底：不再回显工具结果原文，改为一次无工具的自然语言总结调用

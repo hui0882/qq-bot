@@ -16,19 +16,11 @@ vi.mock('../store', () => ({
 
 vi.mock('../parser', () => ({
   cronToReadable: vi.fn(),
+  formatZonedDateTime: vi.fn((ms: number) => new Date(ms).toISOString()),
 }))
 
-vi.mock('../engine', () => ({
-  getCronEngine: vi.fn(() => ({
-    unregisterTask: vi.fn(),
-    registerTask: vi.fn(),
-    enqueuePendingExecution: vi.fn(),
-  })),
-}))
-
-vi.mock('../engine/processor', () => ({
-  createExecution: vi.fn(),
-  computeNextExecutionTime: vi.fn(),
+vi.mock('../engine/run-now', () => ({
+  runTaskNow: vi.fn(),
 }))
 
 describe('handleCronCommand', () => {
@@ -221,10 +213,9 @@ describe('handleCronCommand', () => {
       expect(result).toContain('请指定任务 ID')
     })
 
-    it('应该触发任务执行', async () => {
+    it('应该通过共享 runTaskNow 立即执行并回显结果', async () => {
       const { getTask } = await import('../store')
-      const { createExecution, computeNextExecutionTime } = await import('../engine/processor')
-      const { getCronEngine } = await import('../engine')
+      const { runTaskNow } = await import('../engine/run-now')
 
       vi.mocked(getTask).mockReturnValue({
         id: 'test-id',
@@ -235,40 +226,38 @@ describe('handleCronCommand', () => {
         prompt: '测试提示词',
         outputFormat: 'text',
       } as any)
-      vi.mocked(computeNextExecutionTime).mockReturnValue(Date.now() + 1000)
+      vi.mocked(runTaskNow).mockResolvedValue({
+        executionId: 'exec-1',
+        status: 'success',
+        result: '执行完成',
+        duration: 12,
+        nextExecutionAt: Date.now() + 60_000,
+      })
 
       const result = await handleCronCommand('123456', ['run', 'abc123'])
-      expect(result).toContain('已触发任务「测试任务」执行')
-      expect(createExecution).toHaveBeenCalled()
-      // 回归：创建即时执行后应立即调用 engine.enqueuePendingExecution 入队（参数为任务 id）
-      const engine = vi.mocked(getCronEngine).mock.results[0]!.value as {
-        enqueuePendingExecution: ReturnType<typeof vi.fn>
-      }
-      expect(engine.enqueuePendingExecution).toHaveBeenCalledWith('test-id')
+      expect(result).toContain('已执行任务「测试任务」')
+      expect(result).toContain('执行成功')
+      expect(runTaskNow).toHaveBeenCalledWith('test-id')
     })
 
     it('应该处理执行失败', async () => {
       const { getTask } = await import('../store')
-      const { computeNextExecutionTime } = await import('../engine/processor')
-      const { getCronEngine } = await import('../engine')
+      const { runTaskNow } = await import('../engine/run-now')
 
       vi.mocked(getTask).mockReturnValue({
         id: 'test-id',
         userId: '123456',
         name: '测试任务',
-        scheduleType: 'invalid',
+        scheduleType: 'cron',
+        scheduleCron: '0 9 * * *',
+        prompt: '测试提示词',
+        outputFormat: 'text',
       } as any)
-      // 无效调度类型 → 无法计算下次执行时间（clearAllMocks 不清实现，需显式置空；函数返回类型为 number | null）
-      vi.mocked(computeNextExecutionTime).mockReturnValue(null)
+      vi.mocked(runTaskNow).mockRejectedValue(new Error('boom'))
 
       const result = await handleCronCommand('123456', ['run', 'abc123'])
-      // 无效类型不会创建 Execution，但不会抛出错误
-      expect(result).toContain('已触发任务')
-      // 回归：未创建执行时不应调用 enqueuePendingExecution
-      const engine = vi.mocked(getCronEngine).mock.results[0]!.value as {
-        enqueuePendingExecution: ReturnType<typeof vi.fn>
-      }
-      expect(engine.enqueuePendingExecution).not.toHaveBeenCalled()
+      expect(result).toContain('执行失败')
+      expect(result).toContain('boom')
     })
   })
 

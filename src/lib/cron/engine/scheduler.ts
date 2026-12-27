@@ -36,16 +36,20 @@ import { executeTask } from './executor'
 import { db } from '../../db'
 import { logger } from '../../logger'
 import { repairCronTasks } from '../repair'
+import { acquireOrRenewLease, releaseLease, DEFAULT_LEASE_NAME, DEFAULT_LEASE_TTL_MS } from './lease'
 
 // ============ 默认配置 ============
 
 const DEFAULT_CONFIG: Required<EngineConfig> = {
-  bufferSize: 15,
+  // 缓冲默认值必须 >= MAX_TASKS_PER_USER(20)，避免 20 个任务中第 16-20 个长期饥饿
+  bufferSize: 25,
   tickInterval: 10_000,
   maxConcurrent: 3,
   executionTimeout: 60_000,
   maxRetries: 2,
   missedPolicy: 'skip',
+  leaseName: DEFAULT_LEASE_NAME,
+  leaseTtlMs: DEFAULT_LEASE_TTL_MS,
 }
 
 // ============ 引擎类 ============
@@ -77,6 +81,18 @@ export class CronEngine {
   /** 上次日志记录的等待 scheduledAt（避免 tick 等待分支刷屏） */
   private lastLoggedWaitScheduledAt: number | null = null
 
+  /** 当前实例 SQLite lease owner 标识 */
+  private readonly leaseOwnerId = `${process.pid}:${crypto.randomUUID()}`
+
+  /** 当前是否持有调度租约（leader） */
+  private leader = false
+
+  /** 等待租约日志只打一次，避免每 tick 刷屏 */
+  private loggedLeaseHeldByOther = false
+
+  /** 并发满载日志去重 */
+  private loggedConcurrencyFull = false
+
   constructor(config?: EngineConfig) {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.buffer = new PreFetchBuffer(this.config.bufferSize)
@@ -100,7 +116,6 @@ export class CronEngine {
       return
     }
 
-    // 进程级去重：同进程已有其他引擎实例在主循环中时不重复启动（P1-C）
     const started = globalForEngineStart.__napcatCronEngineStarted
     if (started && started.pid === process.pid && started.instance !== this && started.instance.running) {
       logger.logSystem('CronEngine: start_skipped_another_instance_running', { pid: process.pid })
@@ -113,53 +128,33 @@ export class CronEngine {
       bufferSize: this.config.bufferSize,
       tickInterval: this.config.tickInterval,
       maxConcurrent: this.config.maxConcurrent,
+      leaseName: this.config.leaseName,
+      leaseTtlMs: this.config.leaseTtlMs,
     })
 
     try {
-      // 0. 启动数据修复（幂等：类型反推 / 终态补标）；失败不阻塞启动
-      try {
-        const fixed = repairCronTasks()
-        if (fixed > 0) {
-          logger.logSystem('CronEngine: repair_done', { fixed })
-        }
-      } catch (err) {
-        logger.logSystem('cron.repair_failed', {
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-
-      // 1. 加载任务
-      this.loadTasks()
-
-      // 2. 宕机恢复（宽限窗口 = max(30s, tickInterval*3)；running 判死窗口 = executionTimeout）
-      const enabledTasks = this.getEnabledTasks()
-      const recoveryResult = recover(this.buffer, enabledTasks, this.config.missedPolicy, {
-        graceMs: computeRecoveryGraceMs(this.config.tickInterval),
-        runningTimeoutMs: this.config.executionTimeout,
-      })
-
-      logger.logSystem('CronEngine: recovery_done', {
-        recoveredRunning: recoveryResult.recoveredRunning,
-        handledMissed: recoveryResult.handledMissed,
-        graceKept: recoveryResult.graceKept,
-        buffered: recoveryResult.buffered,
-      })
-
-      // 3. 启动主循环
+      // 启动时抢占/续约 SQLite lease；未抢到时进入 standby，后续 tick 自动重试接管
+      const acquired = this.ensureLeadership()
       this.timer = setInterval(() => {
         this.tick().catch((err) => {
           logger.logSystem('CronEngine: tick_error', { error: String(err) })
         })
       }, this.config.tickInterval)
 
-      // 启动成功后登记（供同进程其他实例的 start 去重判断）
       globalForEngineStart.__napcatCronEngineStarted = { pid: process.pid, instance: this }
-
-      logger.logSystem('CronEngine: started')
+      logger.logSystem('CronEngine: started', {
+        pid: process.pid,
+        leaseOwned: acquired,
+        recoveryDone: acquired,
+      })
     } catch (err) {
-      // 启动失败：复位 running，允许后续重试，避免引擎永久瘫痪
       this.running = false
-      this.timer = null
+      this.leader = false
+      if (this.timer !== null) {
+        clearInterval(this.timer)
+        this.timer = null
+      }
+      releaseLease(this.config.leaseName, this.leaseOwnerId)
       const errorMessage = err instanceof Error ? err.message : String(err)
       logger.logSystem('CronEngine: start_failed', { error: errorMessage })
       throw err
@@ -167,19 +162,85 @@ export class CronEngine {
   }
 
   /**
-   * 停止引擎
+   * 停止引擎并释放自己的租约
    */
   stop(): void {
     if (!this.running) return
 
     this.running = false
-
     if (this.timer !== null) {
       clearInterval(this.timer)
       this.timer = null
     }
+    if (this.leader) {
+      releaseLease(this.config.leaseName, this.leaseOwnerId)
+    }
+    this.leader = false
+    this.loggedLeaseHeldByOther = false
+    this.loggedConcurrencyFull = false
 
     logger.logSystem('CronEngine: stopped')
+  }
+
+  /**
+   * 抢占/续约租约；首次成为 leader 时执行 repair / loadTasks / recover。
+   * 未持有租约的实例不读任务、不巡检、不执行，仅等待租约过期后接管。
+   */
+  private ensureLeadership(): boolean {
+    if (!this.running) return false
+    const acquired = acquireOrRenewLease(
+      this.config.leaseName,
+      this.leaseOwnerId,
+      this.config.leaseTtlMs,
+    )
+    if (!acquired) {
+      if (this.leader) {
+        this.leader = false
+        logger.logSystem('CronEngine: lease_lost', { leaseName: this.config.leaseName })
+      }
+      if (!this.loggedLeaseHeldByOther) {
+        this.loggedLeaseHeldByOther = true
+        logger.logSystem('CronEngine: lease_held_by_other', { leaseName: this.config.leaseName })
+      }
+      return false
+    }
+
+    this.loggedLeaseHeldByOther = false
+    if (!this.leader) {
+      this.initializeLeaderState()
+      this.leader = true
+      logger.logSystem('CronEngine: lease_acquired', {
+        leaseName: this.config.leaseName,
+        ttlMs: this.config.leaseTtlMs,
+      })
+    }
+    return true
+  }
+
+  /** leader 初始化：修复旧数据、加载任务、宕机恢复、填充缓冲 */
+  private initializeLeaderState(): void {
+    try {
+      const fixed = repairCronTasks()
+      if (fixed > 0) logger.logSystem('CronEngine: repair_done', { fixed })
+    } catch (err) {
+      logger.logSystem('cron.repair_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+
+    this.loadTasks()
+    this.buffer.clear()
+    const enabledTasks = this.getEnabledTasks()
+    const recoveryResult = recover(this.buffer, enabledTasks, this.config.missedPolicy, {
+      graceMs: computeRecoveryGraceMs(this.config.tickInterval),
+      runningTimeoutMs: this.config.executionTimeout,
+    })
+    logger.logSystem('CronEngine: recovery_done', {
+      recoveredRunning: recoveryResult.recoveredRunning,
+      handledMissed: recoveryResult.handledMissed,
+      graceKept: recoveryResult.graceKept,
+      buffered: recoveryResult.buffered,
+    })
   }
 
   // ============ 主循环 ============
@@ -195,27 +256,32 @@ export class CronEngine {
    */
   private async tick(): Promise<void> {
     if (!this.running) return
+    if (!this.ensureLeadership()) return
 
-    // P0-1 放大器修复：周期性巡检 DB 中的"无主 pending"并推入堆。
-    // 旧逻辑只在缓冲为空时 refill——长驻实例堆顶是远期任务时，
-    // finalize 续期写入 DB 的下一条 pending 永远不会入堆，
-    // 导致 interval/cron 任务只执行一次。
+    // 先检查并发额度，再 pop + CAS：避免先 casRunning 抢占后才发现满载造成 running 泄漏
+    if (this.executing.size >= this.config.maxConcurrent) {
+      if (!this.loggedConcurrencyFull) {
+        this.loggedConcurrencyFull = true
+        logger.logSystem('CronEngine: concurrency_limit', {
+          running: this.executing.size,
+          maxConcurrent: this.config.maxConcurrent,
+        })
+      }
+      return
+    }
+    this.loggedConcurrencyFull = false
+
     this.sweepOrphanPendings()
 
     const now = Date.now()
     const exec = this.buffer.peek()
 
     if (!exec) {
-      // 缓冲为空，尝试填充（为没有任何 pending 的任务创建 Execution）
       this.refillBuffer()
       return
     }
 
-    // 如果还没到执行时间，等待
     if (exec.scheduledAt > now) {
-      // 未到期：静默等待下个 tick。
-      // 仅在等待目标变化时打一条日志（避免每 10s 刷屏），
-      // 便于排查"任务永不触发"类问题（如 16 位时间戳毒化）。
       if (this.lastLoggedWaitScheduledAt !== exec.scheduledAt) {
         this.lastLoggedWaitScheduledAt = exec.scheduledAt
         logger.logSystem('CronEngine: tick_waiting', {
@@ -230,12 +296,9 @@ export class CronEngine {
       return
     }
 
-    // 弹出堆顶
     const nextExec = this.buffer.pop()
     if (!nextExec) return
 
-    // P1-B：执行前以 DB 复查任务仍存在且可调度（内存缓存可能过期）。
-    // 已删除/禁用/终态的任务不再执行，直接取消其执行记录，堵住"已删任务复活"通道。
     if (!isTaskActiveInDb(nextExec.taskId)) {
       markCancelled(nextExec.id)
       logger.logSystem('CronEngine: execution_skipped_task_gone', {
@@ -247,28 +310,13 @@ export class CronEngine {
       return
     }
 
-    // CAS 抢占
     if (!casRunning(nextExec.id, now)) {
-      // 抢占失败（可能已被其他进程抢占），跳过
       logger.logSystem('CronEngine: cas_failed', { executionId: nextExec.id })
       return
     }
 
-    // 检查并发限制
-    if (this.executing.size >= this.config.maxConcurrent) {
-      // 并发已满，重新入堆（延迟执行）
-      this.buffer.push(nextExec)
-      logger.logSystem('CronEngine: concurrency_limit', {
-        executionId: nextExec.id,
-        running: this.executing.size,
-      })
-      return
-    }
-
-    // 异步执行
     const execPromise = this.executeExecution(nextExec)
     this.executing.set(nextExec.id, execPromise)
-
     execPromise.finally(() => {
       this.executing.delete(nextExec.id)
     })
@@ -395,6 +443,12 @@ export class CronEngine {
       enabled: true,
       createdAt: exec.createdAt,
       updatedAt: exec.createdAt,
+      silent: exec.silent,
+      mode: exec.mode,
+      timezone: exec.timezone,
+      channel: exec.channel,
+      scene: exec.scene,
+      targetId: exec.targetId,
     }
   }
 
@@ -409,10 +463,13 @@ export class CronEngine {
     const enabledTasks = this.getEnabledTasks()
     const count = fillBuffer(this.buffer, enabledTasks)
 
-    logger.logSystem('CronEngine: buffer_refilled', {
-      count,
-      buffered: this.buffer.size,
-    })
+    // 无待执行任务时不刷屏写入 buffer_refilled 日志
+    if (count > 0) {
+      logger.logSystem('CronEngine: buffer_refilled', {
+        count,
+        buffered: this.buffer.size,
+      })
+    }
   }
 
   // ============ 任务管理 ============
@@ -438,7 +495,7 @@ export class CronEngine {
    * 获取所有启用的任务
    */
   private getEnabledTasks(): Task[] {
-    return Array.from(this.tasks.values()).filter(t => t.enabled)
+    return Array.from(this.tasks.values()).filter((t) => t.enabled && !t.status)
   }
 
   /**
@@ -454,7 +511,7 @@ export class CronEngine {
 
     this.buffer.removeByTask(task.id)
 
-    if (this.running) {
+    if (this.running && this.leader) {
       pushTaskToBuffer(this.buffer, task)
     }
   }
@@ -469,7 +526,7 @@ export class CronEngine {
    * @returns 是否成功入队
    */
   enqueuePendingExecution(taskId: string): boolean {
-    if (!this.running || this.buffer.isFull || this.buffer.hasTask(taskId)) {
+    if (!this.running || !this.leader || this.buffer.isFull || this.buffer.hasTask(taskId)) {
       return false
     }
 
@@ -499,6 +556,7 @@ export class CronEngine {
       runningCount: this.executing.size,
       totalTasks: this.tasks.size,
       enabledTasks: this.getEnabledTasks().length,
+      leaseOwned: this.leader,
     }
   }
 

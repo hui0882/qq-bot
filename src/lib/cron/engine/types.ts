@@ -11,6 +11,8 @@
  * - CAS 并发控制: pending → running 用 WHERE status='pending' 原子抢占
  */
 
+import type { ExecutionMode, TaskChannel, TaskScene } from '../types'
+
 // ============ 状态机类型 ============
 
 /**
@@ -127,6 +129,25 @@ export interface Task {
   runCount?: number
   /** 是否静默模式（静默时只发送状态提示，不发送 AI 回复） */
   silent?: boolean
+  /** 执行模式（默认 agent；reminder 零 LLM 直发） */
+  mode?: ExecutionMode
+  /** 任务时区（默认 Asia/Shanghai） */
+  timezone?: string
+  /** 来源通道快照 */
+  channel?: TaskChannel
+  /** 来源场景快照 */
+  scene?: TaskScene
+  /** 来源目标 ID（私聊 openid/QQ 号或群号） */
+  targetId?: string
+}
+
+/** 结构化执行错误（落库前序列化到 error 列） */
+export interface ExecutionErrorInfo {
+  code: string
+  message: string
+  retryable?: boolean
+  rateLimited?: boolean
+  channelUnavailable?: boolean
 }
 
 /**
@@ -170,6 +191,20 @@ export interface TaskExecution {
   attempts: number
   /** 最大重试次数 */
   maxRetries: number
+  /** 执行模式快照 */
+  mode?: ExecutionMode
+  /** 时区快照 */
+  timezone?: string
+  /** 通道快照 */
+  channel?: TaskChannel
+  /** 场景快照 */
+  scene?: TaskScene
+  /** 目标 ID 快照 */
+  targetId?: string
+  /** 是否静默模式快照 */
+  silent?: boolean
+  /** 结构化错误信息（从 error 列 JSON 解码） */
+  errorInfo?: ExecutionErrorInfo
   /** 创建时间戳（毫秒） */
   createdAt: number
 }
@@ -192,6 +227,10 @@ export interface EngineConfig {
   maxRetries?: number
   /** 错过执行策略（默认 'skip'） */
   missedPolicy?: MissedPolicy
+  /** SQLite 租约名称（默认 cron_engine） */
+  leaseName?: string
+  /** SQLite 租约 TTL（毫秒，默认 30000） */
+  leaseTtlMs?: number
 }
 
 /**
@@ -208,6 +247,8 @@ export interface EngineStatus {
   totalTasks: number
   /** 启用任务数 */
   enabledTasks: number
+  /** 当前实例是否持有调度租约 */
+  leaseOwned?: boolean
 }
 
 /**
@@ -227,4 +268,12 @@ export interface ExecutionResult {
   attempts: number
   /** 限流标记：LLM 调用重试耗尽且最后错误为 429 时为 true，用于失败通知的友好文案 */
   rateLimited?: boolean
+  /** 是否可重试（仅网络/超时等瞬时错误） */
+  retryable?: boolean
+  /** 主通道不可用（未配置/断连），失败通知同通道应跳过 */
+  channelUnavailable?: boolean
+  /** 最终是否按静默语义发送了确认文案 */
+  silent?: boolean
+  /** 实际执行模式 */
+  mode?: ExecutionMode
 }

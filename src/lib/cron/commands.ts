@@ -6,10 +6,8 @@
 
 import type { CronTask, CronLog } from './types'
 import { getUserTasks, getTask, deleteTask, updateTask, getTaskLogs } from './store'
-import { cronToReadable } from './parser'
-import { getCronEngine } from './engine'
-import { createExecution, computeNextExecutionTime } from './engine/processor'
-import type { Task } from './engine/types'
+import { cronToReadable, formatZonedDateTime } from './parser'
+import { runTaskNow } from './engine/run-now'
 
 // ============ 命令路由 ============
 
@@ -191,44 +189,22 @@ async function handleRun(userId: string, taskId: string): Promise<string> {
   }
 
   try {
-    // 使用新引擎创建即时执行
-    const engine = getCronEngine()
-    const nextTime = computeNextExecutionTime({
-      id: task.id,
-      userId: task.userId,
-      name: task.name,
-      description: task.description,
-      schedule: { type: task.scheduleType === 'at' ? 'oneTime' : task.scheduleType === 'every' ? 'interval' : 'cron', at: task.scheduleAt, interval: task.scheduleInterval, expression: task.scheduleCron },
-      scheduleRaw: task.scheduleRaw,
-      prompt: task.prompt,
-      tools: task.tools,
-      outputFormat: task.outputFormat,
-      enabled: true,
-      endTime: task.endTime,
-      createdAt: task.createdAt,
-      updatedAt: task.updatedAt,
-    }, Date.now())
-
-    if (nextTime) {
-      createExecution({
-        taskId: task.id,
-        userId: task.userId,
-        scheduledAt: Date.now(), // 立即执行
-        status: 'pending',
-        scheduleType: task.scheduleType === 'at' ? 'oneTime' : task.scheduleType === 'every' ? 'interval' : 'cron',
-        taskName: task.name,
-        prompt: task.prompt,
-        tools: task.tools ? JSON.stringify(task.tools) : undefined,
-        outputFormat: task.outputFormat,
-        attempts: 0,
-        maxRetries: 2,
-      })
-
-      // 立即入队到引擎缓冲，使本次触发的执行尽快被调度（不修改任务定义）
-      engine.enqueuePendingExecution(task.id)
-    }
-
-    return `🚀 已触发任务「${task.name}」执行\n稍后将收到执行结果`
+    // 与 /api/cron-engine/tasks/[id]/run 共用同一链路：
+    // 立即执行后 finalizeExecution(..., { manualRun: true })，不额外生成第二条 pending
+    const result = await runTaskNow(task.id)
+    const statusText = result.status === 'success'
+      ? '✅ 执行成功'
+      : result.status === 'timeout'
+        ? '⏱️ 执行超时'
+        : '❌ 执行失败'
+    const detail = result.status === 'success'
+      ? result.result
+        ? `\n结果：${result.result.slice(0, 200)}${result.result.length > 200 ? '...' : ''}`
+        : ''
+      : result.error
+        ? `\n原因：${result.error.slice(0, 200)}`
+        : ''
+    return `🚀 已执行任务「${task.name}」\n${statusText}（${result.duration}ms）${detail}`
   } catch (err) {
     return `❌ 执行失败: ${err instanceof Error ? err.message : String(err)}`
   }
@@ -334,14 +310,8 @@ function formatSchedule(task: CronTask): string {
 /**
  * 格式化 Unix 时间戳（毫秒）为本地时间字符串
  */
-function formatTimestamp(ms: number): string {
-  const date = new Date(ms)
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  const hour = String(date.getHours()).padStart(2, '0')
-  const minute = String(date.getMinutes()).padStart(2, '0')
-  return `${year}-${month}-${day} ${hour}:${minute}`
+function formatTimestamp(ms: number, timezone: string = 'Asia/Shanghai'): string {
+  return formatZonedDateTime(ms, timezone, { second: '2-digit' as const })
 }
 
 /**

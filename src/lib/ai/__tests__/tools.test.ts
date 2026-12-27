@@ -105,12 +105,13 @@ describe('executeToolCall - 定时任务工具成功判定', () => {
     expect(result.success).toBe(true)
   })
 
-  it('警示类消息（⚠️ 开头，非失败）应判定为成功', async () => {
+  it('警示类消息（⚠️ 开头）应判定为 warning + success=false，供模型识别空更新/告警', async () => {
     mockExecuteCronToolCall.mockResolvedValue('⚠️ 任务「测试」已经是暂停状态')
 
     const result = await executeToolCall(123, 'pause_scheduled_task', {})
 
-    expect(result.success).toBe(true)
+    expect(result.success).toBe(false)
+    expect(result.status).toBe('warning')
   })
 
   it('executeCronToolCall 抛异常时判定为失败', async () => {
@@ -139,15 +140,21 @@ describe('executeToolCall - 定时任务工具成功判定', () => {
     expect(result.message).toBe('批量操作完成：成功 1 / 失败 0')
   })
 
-  it.each([
-    '批量操作完成：成功 2 / 失败 0',
-    '批量操作完成：成功 1 / 失败 2\n✅ abc12345 任务A: 已删除\n❌ xyz98765 任务B: 任务不存在\n❌ qwe45678 任务C: 任务不存在',
-  ])('批量完成消息（含部分失败）应判定为成功：%s', async (message) => {
+  it('批量全部成功应判定为 success', async () => {
+    const message = '批量操作完成：成功 2 / 失败 0'
     mockExecuteCronToolCall.mockResolvedValue(message)
-
     const result = await executeToolCall(123, 'batch_delete_scheduled_tasks', {})
-
     expect(result.success).toBe(true)
+    expect(result.status).toBe('success')
+    expect(result.message).toBe(message)
+  })
+
+  it('批量部分失败应判定为 partial + success=false，不伪装成完全成功', async () => {
+    const message = '批量操作完成：成功 1 / 失败 2\n✅ abc12345 任务A: 已删除\n❌ xyz98765 任务B: 任务不存在\n❌ qwe45678 任务C: 任务不存在'
+    mockExecuteCronToolCall.mockResolvedValue(message)
+    const result = await executeToolCall(123, 'batch_delete_scheduled_tasks', {})
+    expect(result.success).toBe(false)
+    expect(result.status).toBe('partial')
     expect(result.message).toBe(message)
   })
 })

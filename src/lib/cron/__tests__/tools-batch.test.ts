@@ -168,7 +168,7 @@ describe('batch_create_scheduled_tasks', () => {
     }, USER_A)
 
     expect(result).toContain('批量操作完成：成功 1 / 失败 2')
-    expect(result).toContain('已达 20 个任务上限')
+    expect(result).toContain('20 个活跃任务上限')
     expect(getUserTaskCount(USER_A)).toBe(20)
     // 恰好第 20 个（新任务1）成功落库，后 2 个均被额度拒绝
     expect(getUserTasks(USER_A).find((t) => t.name === '新任务1')).toBeTruthy()

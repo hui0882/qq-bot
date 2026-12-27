@@ -6,34 +6,81 @@
  */
 
 import type { ToolDefinition } from '@/lib/ai/types'
-import type { CreateTaskParams, CronTask, ParsedSchedule } from './types'
-import { createTask, getUserTaskCount, updateTask, getUserTasks, getTask, deleteTask, getTaskLogs } from './store'
-import { parseSchedule, calculateNextRun, cronToReadable, applyTimeShift, parseTimeShiftSeconds } from './parser'
+import type {
+  CreateTaskParams,
+  CronTask,
+  ParsedSchedule,
+  ExecutionMode,
+  TaskChannel,
+  TaskScene,
+} from './types'
+import { DEFAULT_TIMEZONE } from './types'
+import {
+  createTask,
+  createTaskWithExecution,
+  getUserTaskCount,
+  updateTask,
+  getUserTasks,
+  getTask,
+  deleteTask,
+  getTaskLogs,
+} from './store'
+import {
+  parseSchedule,
+  parseAtFormat,
+  calculateNextRun,
+  calculateNextCron,
+  cronToReadable,
+  applyTimeShift,
+  parseTimeShiftSeconds,
+  isValidCron,
+  normalizeTimezone,
+  formatZonedDateTime,
+  CronValidationError,
+} from './parser'
+import { configManager } from '../config'
+import { resolveEffectiveChannel } from '../channel/policy'
 import { logger } from '../logger'
+import { buildScheduleFromConfig, buildCronExpression } from './schedule-config'
+export { buildScheduleFromConfig, buildCronExpression } from './schedule-config'
+export type { BuildScheduleResult } from './schedule-config'
 
 // ============ AI 系统提示词 ============
 
 export const CRON_SYSTEM_PROMPT = `## 定时任务管理
 
 ### 时间规则（重要）
+- 默认时区固定为 Asia/Shanghai（UTC+8）；如用户明确提到其他时区，必须传入 IANA timezone（如 "Asia/Shanghai"）
+- 所有绝对时间均按任务 timezone 解析/计算，不依赖服务器本地时区
 - 每次对话的系统提示词末尾会附带当前系统时间：[系统时间: YYYY-MM-DD HH:mm:ss]
-- 历史消息每条带有 [MM-DD HH:mm] 时间戳前缀，表示该消息发送的时间
+- 历史消息可能带有 [MM-DD HH:mm] 时间戳前缀，表示该消息发送的时间
 - 所有时间计算（如"明天早上8点"、"5分钟后"）必须以当前系统时间为基准推算，禁止凭空猜测
+- 单次时间必须晚于当前时间；过去时间会被严格拒绝，禁止用已过时间创建占位任务
 
 ### 用户隔离（硬性约束）
 - 定时任务严格按 QQ 号隔离，每个用户只能查看和操作自己的任务
 - 系统已在函数层强制绑定当前消息发送者的身份，你无法、也不需要传递任何用户 ID
 - 禁止猜测、伪造或转述任何用户 ID；用户要求操作他人（其他 QQ 号）的定时任务时，告知无法完成
 
-### 任务类型判断
-根据用户意图选择类型并构造 schedule_config：
-- oneTime（单次执行）："5分钟后提醒我"、"明天早上8点叫我"、"提醒我一次"
-  schedule_config = { at: "YYYY-MM-DDTHH:mm" 或 "HH:mm" }
-  示例：当前系统时间 2026-09-05 15:00，用户说"明早八点提醒我" → at: "2026-09-06T08:00"
-- cron（循环执行）："每天早上8点"、"每周一9点开会"、"每月1号交房租"
-  schedule_config = { time: "HH:mm", weekdays?: [1-7]（1=周一 ~ 7=周日）, months?: [1-12], days?: [1-31] }
-- interval（间隔执行）："每隔10分钟"、"每2小时"
-  schedule_config = { interval_value: 数字, interval_unit: "m"|"h"|"d", end_time?: "YYYY-MM-DDTHH:mm" }
+### 执行模式（重要）
+- mode: "reminder"：纯提醒模式，零 LLM 直接发送 prompt 到目标通道，稳定无 429 风险
+  - 用户只是要求简单提醒（如"提醒我喝水"、"下午三点开会"）时，优先选 reminder
+  - prompt 写最终要发送给用户的提醒文本，不要写"请帮我提醒..."之类的元指令
+- mode: "agent"：完整多步工具 Agent 模式，执行时可按 tools 调用业务工具（如查课表/查电费/查作业）并汇总
+  - 需要查询、汇总信息或必须调用业务工具时选 agent
+- 未明确时默认 agent；任务声明 tools 时必须是可用工具名数组（如 ["query_homework","query_electricity"]）
+
+### 单次 / 周期契约
+- oneTime（单次执行）：
+  - schedule_config.at 支持明确时间 "YYYY-MM-DD HH:mm(:ss)" / ISO 8601 / "HH:mm" / 相对时间 "in 5m"、"in 2h"、"in 1d"
+  - 例："5分钟后提醒我" → schedule_type: "oneTime", schedule_config: { at: "in 5m" }
+  - 例："明早8点叫我"（当前 2026-09-05 15:00）→ { at: "2026-09-05 08:00" } 已过会被拒绝，应写未来日期
+- cron（周期执行）：
+  - schedule_config 必须提供 time: "HH:mm"（可选 weekdays 1=周一~7=周日、months 1-12、days 1-31），
+    或直接提供 expression: "0 9 * * *"（标准 5 位 cron）；缺少必填字段会被拒绝，禁止默认 08:00
+- interval（间隔执行）：
+  - schedule_config 必须同时提供 interval_value（数字）和 interval_unit（"m"|"h"|"d"），最小 1 分钟；可选 end_time
+  - 例："每 10 分钟" → { interval_value: 10, interval_unit: "m" }
 - 意图模糊（如只说"定时提醒我"却未说时间或类型）时必须追问确认；创建前需用户明确确认
 
 ### 批量操作指引
@@ -41,16 +88,19 @@ export const CRON_SYSTEM_PROMPT = `## 定时任务管理
   batch_create_scheduled_tasks / batch_update_scheduled_tasks / batch_delete_scheduled_tasks / batch_pause_resume_scheduled_tasks
 - 批量修改/删除/暂停前，先调用 list_scheduled_tasks 获取任务 ID 列表，再把 ID 传入 task_ids 参数
 - 禁止对多个任务逐个循环调用单任务工具
-- batch_update_scheduled_tasks 支持三种方式（可组合）：shared 统一修改提示词/静默/输出格式；schedule_updates 逐任务修改调度；time_shift 批量时间平移（如 "-30m" 提前 30 分钟、"+1h" 推后 1 小时；单次与循环任务适用，间隔任务不适用）
+- 输出格式参数统一为 output_format（兼容旧名 outputFormat），只允许 "text" 或 "voice"
+- batch_update_scheduled_tasks 支持三种方式（可组合）：shared 统一修改提示词/静默/输出格式/mode；schedule_updates 逐任务修改调度；time_shift 批量时间平移（单次与循环适用，间隔不适用）
 
-### 额度与生命周期
-- 每个用户最多 20 个定时任务（含已完成/已过期任务，删除后才释放额度）
+### 定位与额度
+- update/delete/pause/resume 支持 task_id（完整或前 6 位）、task_name（任务名）或 latest: true（最近创建）
+  - task_name 命中多条时会返回候选列表，必须进一步用 task_id 消歧
+- 每个用户最多 20 个活跃任务（completed/expired 不占额度）
 - 单次任务执行成功后自动标记为"执行完成"并保留，用户可手动删除；修改其调度规则可重新激活
 - 循环/间隔任务执行后自动计算下次执行时间；间隔任务到达截止时间自动停止（标记已过期）
-- 其他操作：查看任务 list_scheduled_tasks；查看详情与执行历史 get_scheduled_task_detail；
+- 其他操作：查看任务 list_scheduled_tasks；查看详情 get_scheduled_task_detail；
   修改任务 update_scheduled_task；删除任务 delete_scheduled_task；暂停/恢复 pause_scheduled_task / resume_scheduled_task
-- 修改任务调度时，优先使用结构化参数 schedule_type + schedule_config（而非 schedule 字符串），
-  如把任务改为每天 9:30 → schedule_type: "cron", schedule_config: { time: "09:30" }；改为 10 分钟间隔 → schedule_type: "interval", schedule_config: { interval_value: 10, interval_unit: "m" }`
+- 修改任务调度时优先使用 schedule_type + schedule_config；如把任务改为每天 9:30 → schedule_type: "cron", schedule_config: { time: "09:30" }
+`
 
 // ============ 工具定义（OpenAI 格式） ============
 
@@ -60,13 +110,15 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'create_scheduled_task',
-      description: '创建定时任务。当用户要求定时执行某项操作时使用。',
+      description: '创建定时任务。简单提醒优先 mode="reminder"（零 AI 直发）；需要查课表/电费/作业等业务工具时选 mode="agent"。',
       parameters: {
         type: 'object',
         properties: {
-          name: {
+          name: { type: 'string', description: '任务名称' },
+          mode: {
             type: 'string',
-            description: '任务名称',
+            description: '执行模式：reminder 纯提醒零 LLM 直发；agent 多步工具 Agent。默认 agent',
+            enum: ['agent', 'reminder'],
           },
           schedule_type: {
             type: 'string',
@@ -75,35 +127,33 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
           },
           schedule_config: {
             type: 'object',
-            description: '调度配置，根据类型不同包含不同字段',
+            description: '严格调度配置。oneTime 必填 at（含 in 5m 相对时间）；cron 必填 time 或 expression；interval 必填 interval_value+interval_unit',
             properties: {
-              at: { type: 'string', description: '[oneTime] 执行时间，格式 "YYYY-MM-DDTHH:mm" 或 "HH:mm"' },
+              at: { type: 'string', description: '[oneTime] 执行时间："YYYY-MM-DD HH:mm(:ss)" / ISO 8601 / "HH:mm" / "in 5m"' },
+              expression: { type: 'string', description: '[cron] 标准 5 位 cron 表达式，如 "0 9 * * *"' },
               time: { type: 'string', description: '[cron] 执行时间，格式 "HH:mm"' },
               weekdays: { type: 'array', items: { type: 'number' }, description: '[cron] 星期几，1=周一~7=周日' },
               months: { type: 'array', items: { type: 'number' }, description: '[cron] 月份，1-12' },
               days: { type: 'array', items: { type: 'number' }, description: '[cron] 日期，1-31' },
-              first_run: { type: 'string', description: '[interval] 首次执行时间' },
-              interval_value: { type: 'number', description: '[interval] 间隔数值' },
-              interval_unit: { type: 'string', description: '[interval] 间隔单位：m(分钟)/h(小时)/d(天)' },
-              end_time: { type: 'string', description: '[interval] 截止时间（选填），格式 "YYYY-MM-DDTHH:mm"' },
+              interval_value: { type: 'number', description: '[interval] 间隔数值（必填，正整数）' },
+              interval_unit: { type: 'string', description: '[interval] 间隔单位：m(分钟)/h(小时)/d(天)', enum: ['m', 'h', 'd'] },
+              end_time: { type: 'string', description: '[interval] 截止时间（选填），格式 "YYYY-MM-DD HH:mm"' },
             },
           },
-          prompt: {
-            type: 'string',
-            description: '任务提示词，执行时发送给 AI 的内容',
-          },
-          silent: {
-            type: 'boolean',
-            description: '是否静默模式，true 时只发送状态提示不发送 AI 回复',
-          },
-          outputFormat: {
-            type: 'string',
-            description: '输出格式："text"（文本）或 "voice"（语音）。不传则默认为 "text"',
-          },
+          prompt: { type: 'string', description: '任务提示词；reminder 模式下为直接发送给用户的提醒正文' },
+          timezone: { type: 'string', description: 'IANA 时区，默认 Asia/Shanghai' },
+          silent: { type: 'boolean', description: '是否静默模式：true 时成功只发送状态提示，不发送正文' },
+          output_format: { type: 'string', description: '输出格式："text"（文本）或 "voice"（语音），默认 text', enum: ['text', 'voice'] },
           tools: {
             type: 'array',
-            description: '可用工具列表（字符串数组），限制任务执行时可调用的工具',
+            items: { type: 'string' },
+            description: 'agent 模式允许调用的业务工具名列表，如 ["query_homework","query_electricity"]；不传则默认全部业务工具',
           },
+          channel: { type: 'string', description: '执行通道快照：qqbot 或 napcat；默认当前生效通道', enum: ['qqbot', 'napcat'] },
+          scene: { type: 'string', description: '执行场景快照：private 或 group；默认 private', enum: ['private', 'group'] },
+          target_id: { type: 'string', description: '目标 ID（私聊 openid/QQ 号或群号）；默认当前用户' },
+          idempotency_key: { type: 'string', description: '创建幂等键（可选）；相同用户同 key 只创建一次' },
+          max_retries: { type: 'number', description: '可重试失败的最大退避重试次数，默认 2' },
         },
         required: ['name', 'schedule_type', 'schedule_config', 'prompt'],
       },
@@ -114,9 +164,21 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
     function: {
       name: 'list_scheduled_tasks',
       description: '列出当前用户的所有定时任务。当用户要求查看/列出定时任务时使用。',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_scheduled_task_detail',
+      description: '获取指定定时任务（按 task_id / task_name / latest）的详细信息和执行日志。',
       parameters: {
         type: 'object',
-        properties: {},
+        properties: {
+          task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' },
+          task_name: { type: 'string', description: '任务名称（唯一匹配时直接定位，多条返回候选）' },
+          latest: { type: 'boolean', description: '定位最近创建的一个任务（默认 false）' },
+        },
         required: [],
       },
     },
@@ -124,74 +186,47 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'get_scheduled_task_detail',
-      description: '获取指定定时任务的详细信息和执行日志。',
-      parameters: {
-        type: 'object',
-        properties: {
-          task_id: {
-            type: 'string',
-            description: '任务 ID（完整 ID 或前 6 位）',
-          },
-        },
-        required: ['task_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'update_scheduled_task',
-      description: '更新指定定时任务的属性（名称、调度规则、提示词等）。',
+      description: '更新指定定时任务（按 task_id / task_name / latest 定位）。',
       parameters: {
         type: 'object',
         properties: {
-          task_id: {
-            type: 'string',
-            description: '任务 ID（完整 ID 或前 6 位）',
-          },
-          name: {
-            type: 'string',
-            description: '新的任务名称（可选）',
-          },
+          task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' },
+          task_name: { type: 'string', description: '任务名称（唯一匹配时直接定位，多条返回候选）' },
+          latest: { type: 'boolean', description: '定位最近创建的一个任务' },
+          name: { type: 'string', description: '新的任务名称（可选）' },
+          mode: { type: 'string', description: '新的执行模式：agent 或 reminder', enum: ['agent', 'reminder'] },
           schedule_type: {
             type: 'string',
-            description: '新的任务类型（可选，修改调度时与 schedule_config 同时提供）：oneTime（单次执行）、cron（循环执行）、interval（间隔执行）',
+            description: '新的任务类型：oneTime / cron / interval',
             enum: ['oneTime', 'cron', 'interval'],
           },
           schedule_config: {
             type: 'object',
-            description: '新的调度配置（可选，修改调度时与 schedule_type 同时提供），字段同 create_scheduled_task 的 schedule_config',
+            description: '新的调度配置，字段同 create_scheduled_task 的 schedule_config',
             properties: {
-              at: { type: 'string', description: '[oneTime] 执行时间，格式 "YYYY-MM-DDTHH:mm" 或 "HH:mm"' },
+              at: { type: 'string', description: '[oneTime] 执行时间，格式 "YYYY-MM-DD HH:mm" / "HH:mm" / "in 5m"' },
+              expression: { type: 'string', description: '[cron] 标准 5 位 cron 表达式' },
               time: { type: 'string', description: '[cron] 执行时间，格式 "HH:mm"' },
               weekdays: { type: 'array', items: { type: 'number' }, description: '[cron] 星期几，1=周一~7=周日' },
               months: { type: 'array', items: { type: 'number' }, description: '[cron] 月份，1-12' },
               days: { type: 'array', items: { type: 'number' }, description: '[cron] 日期，1-31' },
-              first_run: { type: 'string', description: '[interval] 首次执行时间' },
-              interval_value: { type: 'number', description: '[interval] 间隔数值' },
-              interval_unit: { type: 'string', description: '[interval] 间隔单位：m(分钟)/h(小时)/d(天)' },
-              end_time: { type: 'string', description: '[interval] 截止时间（选填），格式 "YYYY-MM-DDTHH:mm"' },
+              interval_value: { type: 'number', description: '[interval] 间隔数值（必填）' },
+              interval_unit: { type: 'string', description: '[interval] 间隔单位：m/h/d', enum: ['m', 'h', 'd'] },
+              end_time: { type: 'string', description: '[interval] 截止时间（选填）' },
             },
           },
-          schedule: {
-            type: 'string',
-            description: '新的调度规则（可选，向后兼容，优先使用 schedule_type + schedule_config）。调度串示例："every 10m"（每 10 分钟）、"0 8 * * 1"（每周一 8 点）、"at 2026-09-06T08:00"（指定时刻执行一次）',
-          },
-          prompt: {
-            type: 'string',
-            description: '新的任务提示词（可选）',
-          },
-          silent: {
-            type: 'boolean',
-            description: '是否静默模式（可选）',
-          },
-          output_format: {
-            type: 'string',
-            description: '输出格式（可选）："text" 或 "voice"',
-          },
+          schedule: { type: 'string', description: '调度规则字符串（向后兼容，优先使用 schedule_type + schedule_config）' },
+          prompt: { type: 'string', description: '新的任务提示词（可选）' },
+          timezone: { type: 'string', description: '新的 IANA 时区（可选）' },
+          silent: { type: 'boolean', description: '是否静默模式（可选）' },
+          output_format: { type: 'string', description: '输出格式："text" 或 "voice"', enum: ['text', 'voice'] },
+          tools: { type: 'array', items: { type: 'string' }, description: '新的业务工具名列表（可选）' },
+          channel: { type: 'string', description: '新的通道快照', enum: ['qqbot', 'napcat'] },
+          scene: { type: 'string', description: '新的场景快照', enum: ['private', 'group'] },
+          target_id: { type: 'string', description: '新的目标 ID' },
         },
-        required: ['task_id'],
+        required: [],
       },
     },
   },
@@ -199,16 +234,15 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_scheduled_task',
-      description: '删除指定定时任务及其执行日志。',
+      description: '删除指定定时任务及其执行日志（按 task_id / task_name / latest 定位）。',
       parameters: {
         type: 'object',
         properties: {
-          task_id: {
-            type: 'string',
-            description: '任务 ID（完整 ID 或前 6 位）',
-          },
+          task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' },
+          task_name: { type: 'string', description: '任务名称（唯一匹配时直接定位，多条返回候选）' },
+          latest: { type: 'boolean', description: '定位最近创建的一个任务' },
         },
-        required: ['task_id'],
+        required: [],
       },
     },
   },
@@ -216,16 +250,15 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'pause_scheduled_task',
-      description: '暂停指定定时任务，暂停后任务将不再执行。',
+      description: '暂停指定定时任务；暂停后任务不再执行（按 task_id / task_name / latest 定位）。',
       parameters: {
         type: 'object',
         properties: {
-          task_id: {
-            type: 'string',
-            description: '任务 ID（完整 ID 或前 6 位）',
-          },
+          task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' },
+          task_name: { type: 'string', description: '任务名称（唯一匹配时直接定位，多条返回候选）' },
+          latest: { type: 'boolean', description: '定位最近创建的一个任务' },
         },
-        required: ['task_id'],
+        required: [],
       },
     },
   },
@@ -233,16 +266,15 @@ const CRON_BASE_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'resume_scheduled_task',
-      description: '恢复已暂停的定时任务，恢复后将继续按调度规则执行。',
+      description: '恢复已暂停的定时任务（按 task_id / task_name / latest 定位）。',
       parameters: {
         type: 'object',
         properties: {
-          task_id: {
-            type: 'string',
-            description: '任务 ID（完整 ID 或前 6 位）',
-          },
+          task_id: { type: 'string', description: '任务 ID（完整 ID 或前 6 位）' },
+          task_name: { type: 'string', description: '任务名称（唯一匹配时直接定位，多条返回候选）' },
+          latest: { type: 'boolean', description: '定位最近创建的一个任务' },
         },
-        required: ['task_id'],
+        required: [],
       },
     },
   },
@@ -287,17 +319,54 @@ const BATCH_CRON_TOOLS: Array<{
                   type: 'object',
                   description: '调度配置，字段同 create_scheduled_task 的 schedule_config',
                 },
+                mode: {
+                  type: 'string',
+                  description: '执行模式：agent / reminder（选填，默认 agent）',
+                  enum: ['agent', 'reminder'],
+                },
+                timezone: {
+                  type: 'string',
+                  description: 'IANA 时区（选填，默认 Asia/Shanghai）',
+                },
                 prompt: {
                   type: 'string',
-                  description: '任务提示词，执行时发送给 AI 的内容',
+                  description: '任务提示词，执行时发送给 AI 或 reminder 直接发送的内容',
                 },
                 silent: {
                   type: 'boolean',
                   description: '是否静默模式（选填）',
                 },
-                outputFormat: {
+                output_format: {
                   type: 'string',
                   description: '输出格式："text" 或 "voice"（选填）',
+                  enum: ['text', 'voice'],
+                },
+                tools: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'agent 模式可用业务工具名列表（选填）',
+                },
+                channel: {
+                  type: 'string',
+                  description: '通道快照：qqbot / napcat（选填）',
+                  enum: ['qqbot', 'napcat'],
+                },
+                scene: {
+                  type: 'string',
+                  description: '场景快照：private / group（选填）',
+                  enum: ['private', 'group'],
+                },
+                target_id: {
+                  type: 'string',
+                  description: '目标 ID（选填）',
+                },
+                idempotency_key: {
+                  type: 'string',
+                  description: '幂等键（选填）',
+                },
+                max_retries: {
+                  type: 'number',
+                  description: '最大可重试次数（选填，默认 2）',
                 },
               },
               required: ['name', 'schedule_type', 'schedule_config', 'prompt'],
@@ -328,6 +397,9 @@ const BATCH_CRON_TOOLS: Array<{
               prompt: { type: 'string', description: '新的任务提示词' },
               silent: { type: 'boolean', description: '是否静默模式' },
               output_format: { type: 'string', description: '输出格式："text" 或 "voice"', enum: ['text', 'voice'] },
+              mode: { type: 'string', description: '新的执行模式', enum: ['agent', 'reminder'] },
+              timezone: { type: 'string', description: '新的 IANA 时区' },
+              tools: { type: 'array', items: { type: 'string' }, description: '新的业务工具名列表' },
             },
           },
           schedule_updates: {
@@ -423,67 +495,45 @@ export async function executeCronToolCall(
   args: Record<string, any>,
   userId: string,
 ): Promise<string> {
+  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
   switch (name) {
-    case 'create_scheduled_task': {
-      return createScheduledTask(userId, args)
-    }
-
-    case 'list_scheduled_tasks': {
+    case 'create_scheduled_task':
+      return createScheduledTask(userId, safeArgs)
+    case 'list_scheduled_tasks':
       return listScheduledTasks(userId)
-    }
-
     case 'get_scheduled_task_detail': {
-      const taskId = args.task_id
-      if (!taskId || typeof taskId !== 'string') {
-        return '查询失败：缺少任务 ID'
-      }
-      return getScheduledTaskDetail(userId, taskId)
+      const selected = resolveSelectedTask(userId, safeArgs, '查询')
+      if ('error' in selected) return selected.error
+      return getScheduledTaskDetail(userId, selected.task.id)
     }
-
     case 'update_scheduled_task': {
-      const taskId = args.task_id
-      if (!taskId || typeof taskId !== 'string') {
-        return '更新失败：缺少任务 ID'
-      }
-      return updateScheduledTask(userId, taskId, args)
+      const selected = resolveSelectedTask(userId, safeArgs, '更新')
+      if ('error' in selected) return selected.error
+      return updateScheduledTask(userId, selected.task, safeArgs)
     }
-
     case 'delete_scheduled_task': {
-      const taskId = args.task_id
-      if (!taskId || typeof taskId !== 'string') {
-        return '删除失败：缺少任务 ID'
-      }
-      return deleteScheduledTask(userId, taskId)
+      const selected = resolveSelectedTask(userId, safeArgs, '删除')
+      if ('error' in selected) return selected.error
+      return deleteScheduledTask(userId, selected.task)
     }
-
     case 'pause_scheduled_task': {
-      const taskId = args.task_id
-      if (!taskId || typeof taskId !== 'string') {
-        return '暂停失败：缺少任务 ID'
-      }
-      return pauseScheduledTask(userId, taskId)
+      const selected = resolveSelectedTask(userId, safeArgs, '暂停')
+      if ('error' in selected) return selected.error
+      return pauseScheduledTask(userId, selected.task)
     }
-
     case 'resume_scheduled_task': {
-      const taskId = args.task_id
-      if (!taskId || typeof taskId !== 'string') {
-        return '恢复失败：缺少任务 ID'
-      }
-      return resumeScheduledTask(userId, taskId)
+      const selected = resolveSelectedTask(userId, safeArgs, '恢复')
+      if ('error' in selected) return selected.error
+      return resumeScheduledTask(userId, selected.task)
     }
-
     case 'batch_create_scheduled_tasks':
-      return batchCreateScheduledTasks(userId, args)
-
+      return batchCreateScheduledTasks(userId, safeArgs)
     case 'batch_update_scheduled_tasks':
-      return batchUpdateScheduledTasks(userId, args)
-
+      return batchUpdateScheduledTasks(userId, safeArgs)
     case 'batch_delete_scheduled_tasks':
-      return batchDeleteScheduledTasks(userId, args)
-
+      return batchDeleteScheduledTasks(userId, safeArgs)
     case 'batch_pause_resume_scheduled_tasks':
-      return batchPauseResumeScheduledTasks(userId, args)
-
+      return batchPauseResumeScheduledTasks(userId, safeArgs)
     default:
       return `未知的定时任务工具: ${name}`
   }
@@ -491,35 +541,88 @@ export async function executeCronToolCall(
 
 // ============ 工具实现 ============
 
-/** 每个用户最大任务数（含 completed/expired 终态任务，删除才释放额度） */
+/** 每个用户最大活跃任务数（completed/expired 不占额度） */
 const MAX_TASKS_PER_USER = 20
+
+/** 创建幂等去重窗口 */
+const CREATE_DEDUPE_WINDOW_MS = 5 * 60 * 1000
 
 /**
  * 通过完整 ID 或前 6 位查找用户的任务（第二道归属防线，防前缀匹配撞库）
  */
 function findUserTask(userId: string, taskIdOrPrefix: string): CronTask | null {
-  // 先尝试完整 ID 匹配
   const task = getTask(taskIdOrPrefix)
-  if (task && task.userId === userId) {
-    return task
-  }
+  if (task && task.userId === userId) return task
 
-  // 尝试前缀匹配（仅在用户自己的任务列表中）
   const userTasks = getUserTasks(userId)
   const matched = userTasks.filter((t) => t.id.startsWith(taskIdOrPrefix))
-  if (matched.length === 1) {
-    return matched[0]
-  }
+  if (matched.length === 1) return matched[0]
   if (matched.length > 1) {
     throw new Error(`任务 ID 前缀 "${taskIdOrPrefix}" 匹配到多个任务，请提供更完整的 ID`)
   }
-
   return null
 }
 
+interface TaskSelectionSuccess {
+  task: CronTask
+}
+interface TaskSelectionError {
+  error: string
+}
+type TaskSelection = TaskSelectionSuccess | TaskSelectionError
+
+function formatCandidateList(label: string, candidates: CronTask[]): string {
+  const lines = [`❌ 找到 ${candidates.length} 个${label}，请提供更精确的 task_id：`]
+  candidates.forEach((task, index) => {
+    lines.push(`${index + 1}. ${task.name}（ID: ${task.id}，状态: ${taskStatusText(task)}）`)
+  })
+  return lines.join('\n')
+}
+
 /**
- * 格式化调度规则为可读文本
+ * 按 task_id / task_name / latest 选择任务。
+ * - task_name 命中多条：返回候选列表，不执行任何修改
+ * - latest: true：选择 createdAt 最新的任务；同刻并列时返回候选
  */
+function resolveSelectedTask(userId: string, args: Record<string, any>, action: string): TaskSelection {
+  const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : ''
+  if (taskId) {
+    try {
+      const task = findUserTask(userId, taskId)
+      if (!task) return { error: `❌ 任务不存在，请检查任务 ID` }
+      return { task }
+    } catch (err) {
+      return { error: `❌ ${err instanceof Error ? err.message : String(err)}` }
+    }
+  }
+
+  const taskName = typeof args.task_name === 'string' ? args.task_name.trim() : ''
+  if (taskName) {
+    const tasks = getUserTasks(userId)
+    const matches = tasks.filter((t) => t.name.trim() === taskName)
+    if (matches.length === 0) return { error: `❌ 未找到名为「${taskName}」的定时任务` }
+    if (matches.length > 1) return { error: formatCandidateList(`名为「${taskName}」的任务`, matches) }
+    return { task: matches[0] }
+  }
+
+  if (args.latest === true) {
+    const tasks = [...getUserTasks(userId)].sort((a, b) => b.createdAt - a.createdAt)
+    if (tasks.length === 0) return { error: '❌ 你还没有定时任务' }
+    if (tasks.length > 1 && tasks[0].createdAt === tasks[1].createdAt) {
+      const latestCreatedAt = tasks[0].createdAt
+      return {
+        error: formatCandidateList(
+          '最近创建时间相同的任务',
+          tasks.filter((t) => t.createdAt === latestCreatedAt),
+        ),
+      }
+    }
+    return { task: tasks[0] }
+  }
+
+  return { error: `❌ ${action}失败：请提供 task_id、task_name 或 latest:true 以定位任务` }
+}
+
 function formatScheduleReadable(task: CronTask): string {
   switch (task.scheduleType) {
     case 'cron':
@@ -533,51 +636,32 @@ function formatScheduleReadable(task: CronTask): string {
     }
     case 'at': {
       if (task.scheduleAt == null) return task.scheduleRaw
-      return new Date(task.scheduleAt * 1000).toLocaleString('zh-CN')
+      return formatTimestamp(task.scheduleAt * 1000, task.timezone || DEFAULT_TIMEZONE)
     }
     default:
       return task.scheduleRaw
   }
 }
 
-/**
- * 格式化时间戳（毫秒）为本地时间字符串
- */
-function formatTimestamp(ms: number): string {
-  return new Date(ms).toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
+/** 格式化为任务时区的可读时间 */
+function formatTimestamp(ms: number, timezone: string = DEFAULT_TIMEZONE): string {
+  return formatZonedDateTime(ms, timezone, { second: '2-digit' as const })
 }
 
-/** 截断字符串，超长时以「...」结尾 */
 function truncateText(text: string, max: number): string {
   if (text.length <= max) return text
   return `${text.slice(0, max)}...`
 }
 
-/**
- * 任务类型中文文案：at → 单次 / every → 间隔 / cron → 循环
- */
 function taskTypeText(task: CronTask): string {
   switch (task.scheduleType) {
-    case 'at':
-      return '单次'
-    case 'every':
-      return '间隔'
-    case 'cron':
-      return '循环'
-    default:
-      return String(task.scheduleType)
+    case 'at': return '单次'
+    case 'every': return '间隔'
+    case 'cron': return '循环'
+    default: return String(task.scheduleType)
   }
 }
 
-/**
- * 任务状态中文文案（终态 > 用户暂停 > 待执行/活跃）
- */
 function taskStatusText(task: CronTask): string {
   if (task.status === 'completed') return '已完成'
   if (task.status === 'expired') return '已过期'
@@ -586,226 +670,270 @@ function taskStatusText(task: CronTask): string {
   return '活跃'
 }
 
-/**
- * 从 CronTask 字段反推 ParsedSchedule（供重建 Execution 使用）
- */
 function parsedScheduleFromTask(task: CronTask): ParsedSchedule {
+  const timezone = normalizeTimezone(task.timezone || DEFAULT_TIMEZONE)
   switch (task.scheduleType) {
     case 'cron':
-      return { type: 'cron', cron: task.scheduleCron }
+      return { type: 'cron', trigger: 'recurring', timezone, cron: task.scheduleCron }
     case 'every':
-      return { type: 'every', interval: task.scheduleInterval }
+      return { type: 'every', trigger: 'recurring', timezone, interval: task.scheduleInterval }
     case 'at':
-      return { type: 'at', at: task.scheduleAt }
+      return { type: 'at', trigger: 'once', timezone, at: task.scheduleAt, source: 'absolute' }
     default:
-      return { type: 'cron', cron: task.scheduleCron }
+      return { type: 'cron', trigger: 'recurring', timezone, cron: task.scheduleCron }
   }
 }
 
-/**
- * 将解析结果写入任务更新字段（切换类型时清空其他类型的专属字段）
- */
+/** 切换调度类型时显式写入 null，让 updateTask 清理旧调度列 */
 function applyParsedToUpdates(updates: Record<string, any>, parsed: ParsedSchedule, raw: string): void {
   updates.scheduleType = parsed.type
   updates.scheduleRaw = raw
+  updates.scheduleCron = null
+  updates.scheduleInterval = null
+  updates.scheduleAt = null
+  updates.endTime = null
 
   if (parsed.type === 'cron' && parsed.cron) {
     updates.scheduleCron = parsed.cron
-    updates.scheduleInterval = undefined
-    updates.scheduleAt = undefined
   } else if (parsed.type === 'every' && parsed.interval) {
     updates.scheduleInterval = parsed.interval
-    updates.scheduleCron = undefined
-    updates.scheduleAt = undefined
   } else if (parsed.type === 'at' && parsed.at) {
     updates.scheduleAt = parsed.at
-    updates.scheduleCron = undefined
-    updates.scheduleInterval = undefined
+  } else {
+    throw new CronValidationError('MISSING_FIELD', '解析后的调度规则缺少必要字段', 'schedule')
   }
 }
 
-/**
- * 根据 AI 提供的参数构建调度串（create / update / batch 共用）
- *
- * @returns schedule 调度串 + interval 类型的截止时间（秒）
- * @throws 当任务类型不支持时抛出错误
- */
-function buildScheduleFromConfig(
-  scheduleType: string,
-  scheduleConfig: Record<string, any>,
-): { schedule: string; endTime?: number } {
-  switch (scheduleType) {
-    case 'oneTime':
-      return { schedule: `at ${scheduleConfig.at}` }
-    case 'cron': {
-      // 构建 cron 表达式
-      const { time, weekdays, months, days } = scheduleConfig
-      if (time) {
-        const [hour, minute] = time.split(':')
-        return { schedule: buildCronExpression({ hour, minute, weekdays, months, days }) }
-      }
-      return { schedule: `at ${scheduleConfig.at || '08:00'}` }
+// schedule_config 严格构建器已抽离到 ./schedule-config，避免 API 路由 → tools → engine 循环依赖
+function parseOutputFormatArg(
+  args: Record<string, any>,
+  fallback?: 'text' | 'voice',
+): { value?: 'text' | 'voice'; error?: string } {
+  const raw = args.output_format !== undefined ? args.output_format : args.outputFormat
+  if (raw === undefined) return { value: fallback }
+  if (raw === 'text' || raw === 'voice') return { value: raw }
+  return { error: `无效的输出格式 "${String(raw)}"，只支持 "text" 或 "voice"` }
+}
+
+function parseModeArg(args: Record<string, any>, fallback: ExecutionMode = 'agent'): { value?: ExecutionMode; error?: string } {
+  const raw = args.mode
+  if (raw === undefined || raw === null) return { value: fallback }
+  if (raw === 'agent' || raw === 'reminder') return { value: raw }
+  return { error: `无效的执行模式 "${String(raw)}"，只支持 "agent" 或 "reminder"` }
+}
+
+function resolveTaskRoute(
+  args: Record<string, any>,
+  userId: string,
+  current?: Pick<CronTask, 'channel' | 'scene' | 'targetId'>,
+): { channel: TaskChannel; scene: TaskScene; targetId: string } {
+  let defaultChannel: TaskChannel = current?.channel || 'qqbot'
+  if (!current?.channel) {
+    try {
+      defaultChannel = resolveEffectiveChannel(configManager.getConfig())
+    } catch {
+      defaultChannel = 'qqbot'
     }
-    case 'interval': {
-      const { first_run, interval_value, interval_unit, end_time } = scheduleConfig
-      // 将间隔参数组合为引擎可解析的 every 调度串（如 "every 10m"、"every 2h"）
-      let schedule: string
-      if (interval_value && interval_unit) {
-        schedule = `every ${interval_value}${interval_unit}`
-      } else {
-        schedule = `at ${first_run || '08:00'}`
+  }
+
+  const channelRaw = args.channel ?? current?.channel ?? defaultChannel
+  if (channelRaw !== 'qqbot' && channelRaw !== 'napcat') {
+    throw new CronValidationError('INVALID_FORMAT', `无效的通道 "${String(channelRaw)}"，只支持 qqbot 或 napcat`, 'channel')
+  }
+  const sceneRaw = args.scene ?? current?.scene ?? 'private'
+  if (sceneRaw !== 'private' && sceneRaw !== 'group') {
+    throw new CronValidationError('INVALID_FORMAT', `无效的场景 "${String(sceneRaw)}"，只支持 private 或 group`, 'scene')
+  }
+
+  const explicitTarget = args.target_id ?? args.targetId ?? args.group_id ?? args.groupId
+  let targetId: string | undefined
+  if (explicitTarget !== undefined && explicitTarget !== null && String(explicitTarget).trim()) {
+    targetId = String(explicitTarget).trim()
+  } else if (current?.targetId) {
+    targetId = current.targetId
+  } else if (sceneRaw === 'private') {
+    targetId = userId
+  }
+
+  if (sceneRaw === 'group' && (!targetId || (current?.scene !== 'group' && explicitTarget === undefined))) {
+    throw new CronValidationError('MISSING_FIELD', '群聊定时任务必须提供 target_id（群号）', 'target_id')
+  }
+
+  return {
+    channel: channelRaw as TaskChannel,
+    scene: sceneRaw as TaskScene,
+    targetId: targetId || userId,
+  }
+}
+
+function normalizeToolsArg(raw: unknown): { value?: string[]; error?: string } {
+  if (raw === undefined || raw === null) return {}
+  if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string' || !v.trim())) {
+    return { error: 'tools 必须是工具名字符串数组' }
+  }
+  return { value: [...new Set(raw.map((v) => v.trim()))] }
+}
+
+function computeInitialNextRunMs(parsed: ParsedSchedule, now: number): number {
+  switch (parsed.type) {
+    case 'at': {
+      if (!parsed.at || parsed.at * 1000 <= now) {
+        throw new CronValidationError('PAST_TIME', '单次任务执行时间必须晚于当前时间', 'at')
       }
-      const endTime = end_time
-        ? Math.floor(new Date(end_time).getTime() / 1000)
-        : undefined
-      return { schedule, endTime }
+      return parsed.at * 1000
+    }
+    case 'every': {
+      if (!parsed.interval || parsed.interval < 60) {
+        throw new CronValidationError('INVALID_INTERVAL', '间隔任务最小为 1 分钟', 'interval')
+      }
+      return (Math.floor(now / 1000) + parsed.interval) * 1000
+    }
+    case 'cron': {
+      if (!parsed.cron) {
+        throw new CronValidationError('MISSING_FIELD', 'cron 任务缺少表达式', 'cron')
+      }
+      return calculateNextCron(parsed.cron, Math.floor(now / 1000), parsed.timezone) * 1000
     }
     default:
-      throw new Error(`不支持的任务类型 "${scheduleType}"`)
+      throw new CronValidationError('INVALID_FORMAT', `未知调度类型: ${String((parsed as ParsedSchedule).type)}`, 'schedule')
   }
 }
 
-/**
- * 根据 AI 提供的参数构建 cron 表达式
- */
-function buildCronExpression(config: {
-  hour?: string
-  minute?: string
-  weekdays?: number[]
-  months?: number[]
-  days?: number[]
-}): string {
-  const hour = config.hour || '8'
-  const minute = config.minute || '0'
-
-  // 星期字段
-  let dow = '*'
-  if (config.weekdays && config.weekdays.length > 0) {
-    // 转换：AI 使用 1=周一~7=周日，cron 使用 0=周日, 1=周一~6=周六
-    const cronDays = config.weekdays.map(d => d % 7)
-    dow = cronDays.join(',')
-  }
-
-  // 月份字段
-  let month = '*'
-  if (config.months && config.months.length > 0) {
-    month = config.months.join(',')
-  }
-
-  // 日期字段
-  let dom = '*'
-  if (config.days && config.days.length > 0) {
-    dom = config.days.join(',')
-  }
-
-  return `${minute} ${hour} ${dom} ${month} ${dow}`
-}
-
-// ============ 创建任务（单工具 + 批量共用核心） ============
-
-/** 创建任务核心结果 */
 interface CreateCoreResult {
   success: boolean
-  /** 成功提示或失败原因（不含"创建失败"前缀） */
   message: string
   taskId?: string
   taskName?: string
   scheduleRaw?: string
   scheduleType?: string
   nextRunAt?: number | null
+  mode?: ExecutionMode
+  timezone?: string
+  deduplicated?: boolean
 }
 
 /**
- * 创建任务核心逻辑（单任务工具与批量创建共用）
- *
- * 校验参数 → 额度检查 → 构建调度串 → 解析 → 落库 → 计算下次执行 →
- * 创建首次 Execution 并注册引擎 → 记录 cron.task_created 日志
+ * 创建任务核心：
+ * 严格校验 → 构建/解析调度 → 额度/幂等去重 → 同一 SQLite 事务写任务+首条 Execution → 注册引擎
  */
 function createTaskCore(userId: string, args: Record<string, any>): CreateCoreResult {
-  const taskName = args?.name
-  const scheduleType = args?.schedule_type
+  const taskName = typeof args?.name === 'string' ? args.name.trim() : ''
+  const scheduleType = typeof args?.schedule_type === 'string' ? args.schedule_type.trim() : ''
   const scheduleConfig = args?.schedule_config
-  const prompt = args?.prompt
+  const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
 
-  if (!taskName || typeof taskName !== 'string') {
-    return { success: false, message: '缺少任务名称' }
-  }
-  if (!scheduleType || typeof scheduleType !== 'string') {
-    return { success: false, message: '缺少任务类型' }
-  }
-  if (!scheduleConfig || typeof scheduleConfig !== 'object') {
+  if (!taskName) return { success: false, message: '缺少任务名称' }
+  if (!scheduleType) return { success: false, message: '缺少任务类型' }
+  if (!scheduleConfig || typeof scheduleConfig !== 'object' || Array.isArray(scheduleConfig)) {
     return { success: false, message: '缺少调度配置' }
   }
-  if (!prompt || typeof prompt !== 'string') {
-    return { success: false, message: '缺少任务提示词' }
-  }
-
-  // 检查用户任务数量上限（含终态任务，删除才释放）
-  const currentCount = getUserTaskCount(userId)
-  if (currentCount >= MAX_TASKS_PER_USER) {
-    return {
-      success: false,
-      message: `已达 ${MAX_TASKS_PER_USER} 个任务上限（当前 ${currentCount} 个），请先删除不需要的任务再创建`,
-    }
-  }
+  if (!prompt) return { success: false, message: '缺少任务提示词' }
 
   try {
-    // 根据 schedule_type + schedule_config 构建调度规则
-    const built = buildScheduleFromConfig(scheduleType, scheduleConfig)
+    const now = Date.now()
+    const timezone = normalizeTimezone(args.timezone ?? scheduleConfig.timezone ?? DEFAULT_TIMEZONE)
+    const modeResult = parseModeArg(args)
+    if (modeResult.error) return { success: false, message: modeResult.error }
+    const mode = modeResult.value || 'agent'
 
-    // 解析调度规则
-    const parsed = parseSchedule(built.schedule)
+    const outputFormatResult = parseOutputFormatArg(args, 'text')
+    if (outputFormatResult.error) return { success: false, message: outputFormatResult.error }
+    const outputFormat = outputFormatResult.value || 'text'
 
-    // outputFormat 校验：只允许 'text' 或 'voice'，默认 'text'
-    const fmt = args.outputFormat === 'voice' ? 'voice' : 'text'
+    const toolsResult = normalizeToolsArg(args.tools)
+    if (toolsResult.error) return { success: false, message: toolsResult.error }
 
-    // 创建任务
-    const createParams: CreateTaskParams = {
+    const route = resolveTaskRoute(args, userId)
+    const built = buildScheduleFromConfig(scheduleType, scheduleConfig, { timezone, now })
+    const parsed = parseSchedule(built.schedule, { timezone, now })
+    const nextRunAt = computeInitialNextRunMs(parsed, now)
+    const idempotencyKey = typeof args.idempotency_key === 'string'
+      ? args.idempotency_key
+      : typeof args.idempotencyKey === 'string'
+        ? args.idempotencyKey
+        : undefined
+    const maxRetriesRaw = args.max_retries ?? args.maxRetries
+    const maxRetries = maxRetriesRaw === undefined ? 2 : Number(maxRetriesRaw)
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10) {
+      return { success: false, message: 'max_retries 必须是 0-10 的整数' }
+    }
+
+    const atomic = createTaskWithExecution({
       userId,
       name: taskName,
+      description: typeof args.description === 'string' ? args.description.trim() || undefined : undefined,
       schedule: built.schedule,
       prompt,
-      silent: args.silent ?? false,
-      outputFormat: fmt,
-      tools: args.tools,
+      tools: toolsResult.value,
       endTime: built.endTime,
-    }
-    const task = createTask(createParams)
-
-    // 更新任务的调度信息
-    const updates: Record<string, any> = {
+      silent: Boolean(args.silent),
+      outputFormat,
       scheduleType: parsed.type,
+      scheduleCron: parsed.type === 'cron' ? parsed.cron : null,
+      scheduleInterval: parsed.type === 'every' ? parsed.interval : null,
+      scheduleAt: parsed.type === 'at' ? parsed.at : null,
+      nextRunAt,
+      idempotencyKey,
+      mode,
+      timezone,
+      channel: route.channel,
+      scene: route.scene,
+      targetId: route.targetId,
+      maxRetries,
+      firstExecutionAt: nextRunAt,
+      maxTasks: MAX_TASKS_PER_USER,
+      dedupeWindowMs: CREATE_DEDUPE_WINDOW_MS,
+    }, now)
+
+    if (atomic.quotaExceeded) {
+      return {
+        success: false,
+        message: `已达 ${MAX_TASKS_PER_USER} 个活跃任务上限（当前 ${atomic.activeCount ?? MAX_TASKS_PER_USER} 个），请先删除不需要的任务再创建`,
+      }
     }
 
-    if (parsed.type === 'cron' && parsed.cron) {
-      updates.scheduleCron = parsed.cron
-    } else if (parsed.type === 'every' && parsed.interval) {
-      updates.scheduleInterval = parsed.interval
-    } else if (parsed.type === 'at' && parsed.at) {
-      updates.scheduleAt = parsed.at
+    if (!atomic.task) {
+      return { success: false, message: '任务保存失败' }
     }
 
-    if (built.endTime !== undefined) {
-      updates.endTime = built.endTime
+    if (!atomic.created) {
+      const existing = atomic.task
+      logger.logSystem('cron.task_deduplicated', {
+        userId,
+        taskId: existing.id,
+        duplicateType: atomic.duplicateType,
+        idempotencyKey: idempotencyKey || undefined,
+      })
+      return {
+        success: true,
+        message: `已存在相同任务「${existing.name}」（ID: ${existing.id}），未重复创建`,
+        taskId: existing.id,
+        taskName: existing.name,
+        scheduleRaw: existing.scheduleRaw,
+        scheduleType: existing.scheduleType,
+        nextRunAt: existing.nextRunAt ?? null,
+        mode: existing.mode,
+        timezone: existing.timezone,
+        deduplicated: true,
+      }
     }
 
-    // 计算下次执行时间
-    const nextRunSeconds = calculateNextRun({ ...task, ...updates } as any)
-    updates.nextRunAt = nextRunSeconds * 1000
-
-    // 更新任务
-    updateTask(task.id, updates)
-
-    // 创建首次执行并注册到引擎，使新任务立即生效
-    createFirstExecution({ ...task, ...updates } as CronTask, parsedToScheduleConfig(parsed))
-
+    const task = atomic.task
     logger.logSystem('cron.task_created', {
       userId,
       taskId: task.id,
       taskName: task.name,
       scheduleType: parsed.type,
       schedule: built.schedule,
+      mode,
+      timezone,
+      channel: route.channel,
+      scene: route.scene,
+      targetId: route.targetId,
     })
+
+    // 注册引擎（首条 pending 已在事务内写入，register 只负责入堆）
+    getCronEngine().registerTask(buildEngineTaskFromCronTask(task))
 
     return {
       success: true,
@@ -814,10 +942,14 @@ function createTaskCore(userId: string, args: Record<string, any>): CreateCoreRe
       taskName: task.name,
       scheduleRaw: built.schedule,
       scheduleType: parsed.type,
-      nextRunAt: updates.nextRunAt,
+      nextRunAt: task.nextRunAt ?? nextRunAt,
+      mode: task.mode,
+      timezone: task.timezone,
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = error instanceof Error
+      ? (error instanceof CronValidationError ? `[${error.code}] ${error.message}` : error.message)
+      : String(error)
     logger.logSystem('cron.task_created', {
       userId,
       taskName,
@@ -838,15 +970,22 @@ async function createScheduledTask(userId: string, args: Record<string, any>): P
     return `创建失败：${core.message}`
   }
 
+  if (core.deduplicated) {
+    return `⏳ ${core.message}`
+  }
+
   const repeatText = core.scheduleType === 'at' ? '一次性' : '重复执行'
   const silentText = args.silent ? '，静默模式' : ''
-  const nextRunText = core.nextRunAt ? formatTimestamp(core.nextRunAt) : '—'
+  const nextRunText = core.nextRunAt ? formatTimestamp(core.nextRunAt, core.timezone) : '—'
+  const modeText = core.mode === 'reminder' ? 'reminder（零 LLM 直发）' : 'agent（多步工具）'
 
   return `定时任务创建成功！
 
 任务名称：${core.taskName}
 调度规则：${core.scheduleRaw}
-执行模式：${repeatText}${silentText}
+触发类型：${repeatText}
+执行模式：${modeText}${silentText}
+时区：${core.timezone || DEFAULT_TIMEZONE}
 下次执行：${nextRunText}
 任务 ID：${core.taskId}`
 }
@@ -861,16 +1000,17 @@ async function listScheduledTasks(userId: string): Promise<string> {
     return '你还没有定时任务。\n\n💡 直接告诉我你想定时做什么，我来帮你创建～'
   }
 
+  const activeCount = getUserTaskCount(userId)
   const lines: string[] = []
-  lines.push(`📋 你的定时任务列表（${tasks.length}/${MAX_TASKS_PER_USER}）`)
+  lines.push(`📋 你的定时任务列表（活跃 ${activeCount}/${MAX_TASKS_PER_USER}，共 ${tasks.length} 条）`)
   lines.push('')
 
   tasks.forEach((task, index) => {
     const repeatIcon = task.scheduleType === 'at' ? '1️⃣' : '🔁'
     lines.push(`${index + 1}. ${repeatIcon} ${task.name}`)
     lines.push(`   ⏰ ${formatScheduleReadable(task)}`)
-    lines.push(`   类型: ${taskTypeText(task)} | 状态: ${taskStatusText(task)}`)
-    lines.push(`   下次执行: ${task.nextRunAt ? formatTimestamp(task.nextRunAt) : '—'}`)
+    lines.push(`   类型: ${taskTypeText(task)} | 状态: ${taskStatusText(task)} | 模式: ${task.mode}`)
+    lines.push(`   下次执行: ${task.nextRunAt ? formatTimestamp(task.nextRunAt, task.timezone) : '—'}（${task.timezone}）`)
     lines.push(`   上次执行: ${task.lastRunStatus === 'success' ? '✅' : task.lastRunStatus ? '❌' : '—'}`)
     lines.push(`   📝 ${task.prompt.slice(0, 40)}${task.prompt.length > 40 ? '...' : ''}`)
     lines.push(`   🆔 ${task.id.slice(0, 8)} | 已执行 ${task.runCount} 次`)
@@ -908,17 +1048,20 @@ async function getScheduledTaskDetail(userId: string, taskIdOrPrefix: string): P
   lines.push(`⏰ 调度规则：${formatScheduleReadable(task)}`)
   lines.push(`📝 提示词：${task.prompt}`)
   lines.push(`🔁 重复执行：${task.scheduleType === 'at' ? '否' : '是'}`)
+  lines.push(`⚙️ 执行模式：${task.mode === 'reminder' ? 'reminder（零 LLM 直发）' : 'agent（多步工具）'}`)
+  lines.push(`🌏 时区：${task.timezone}`)
+  lines.push(`📡 路由：${task.channel}/${task.scene}/${task.targetId || task.userId}`)
   lines.push(`🔕 静默模式：${task.silent ? '是' : '否'}`)
   lines.push(`📤 输出格式：${task.outputFormat}`)
   lines.push(`📊 状态：${taskStatusText(task)}${task.enabled ? '' : '（用户暂停）'}`)
   lines.push(`📈 已执行：${task.runCount} 次`)
-  lines.push(`🕐 创建时间：${formatTimestamp(task.createdAt)}`)
+  lines.push(`🕐 创建时间：${formatTimestamp(task.createdAt, task.timezone)}`)
 
   if (task.nextRunAt) {
-    lines.push(`⏭️ 下次执行：${formatTimestamp(task.nextRunAt)}`)
+    lines.push(`⏭️ 下次执行：${formatTimestamp(task.nextRunAt, task.timezone)}`)
   }
   if (task.lastRunAt) {
-    lines.push(`⏮️ 上次执行：${formatTimestamp(task.lastRunAt)}`)
+    lines.push(`⏮️ 上次执行：${formatTimestamp(task.lastRunAt, task.timezone)}`)
     if (task.lastRunStatus) {
       const statusIcon = task.lastRunStatus === 'success' ? '✅' : task.lastRunStatus === 'timeout' ? '⏱️' : '❌'
       lines.push(`   结果：${statusIcon} ${task.lastRunStatus}`)
@@ -955,100 +1098,127 @@ async function getScheduledTaskDetail(userId: string, taskIdOrPrefix: string): P
  */
 async function updateScheduledTask(
   userId: string,
-  taskIdOrPrefix: string,
+  task: CronTask,
   args: Record<string, any>,
 ): Promise<string> {
-  const task = findUserTask(userId, taskIdOrPrefix)
-  if (!task) {
-    return '❌ 任务不存在，请检查任务 ID'
-  }
-
   try {
+    const now = Date.now()
     const updates: Record<string, any> = {}
     const changes: string[] = []
     let scheduleChanged = false
     let parsed: ParsedSchedule | undefined
 
-    // 更新名称
+    let targetTimezone = task.timezone || DEFAULT_TIMEZONE
+    if (args.timezone !== undefined) {
+      targetTimezone = normalizeTimezone(args.timezone)
+      if (targetTimezone !== task.timezone) {
+        updates.timezone = targetTimezone
+        changes.push(`时区 → ${targetTimezone}`)
+        if (task.scheduleType === 'cron') scheduleChanged = true
+      }
+    }
+
+    const modeResult = parseModeArg(args, task.mode || 'agent')
+    if (modeResult.error) return `更新失败：${modeResult.error}`
+    if (args.mode !== undefined && modeResult.value !== task.mode) {
+      updates.mode = modeResult.value
+      changes.push(`执行模式 → ${modeResult.value}`)
+    }
+
+    const outputResult = parseOutputFormatArg(args)
+    if (outputResult.error) return `更新失败：${outputResult.error}`
+    if (outputResult.value !== undefined && outputResult.value !== task.outputFormat) {
+      updates.outputFormat = outputResult.value
+      changes.push(`输出格式 → ${updates.outputFormat}`)
+    }
+
+    if (args.tools !== undefined) {
+      const toolsResult = normalizeToolsArg(args.tools)
+      if (toolsResult.error) return `更新失败：${toolsResult.error}`
+      updates.tools = toolsResult.value ?? []
+      changes.push(toolsResult.value?.length ? `工具 → ${toolsResult.value.join(', ')}` : '工具 → 清空（默认业务工具）')
+    }
+
     if (args.name !== undefined && typeof args.name === 'string' && args.name.trim()) {
       updates.name = args.name.trim()
       changes.push(`名称 → "${args.name.trim()}"`)
     }
-
-    // 更新提示词
     if (args.prompt !== undefined && typeof args.prompt === 'string' && args.prompt.trim()) {
       updates.prompt = args.prompt.trim()
       changes.push('提示词已更新')
     }
-
-    // 更新静默模式
     if (args.silent !== undefined) {
       updates.silent = Boolean(args.silent)
       changes.push(`静默模式 → ${updates.silent ? '是' : '否'}`)
     }
 
-    // 更新输出格式
-    if (args.output_format !== undefined) {
-      updates.outputFormat = args.output_format === 'voice' ? 'voice' : 'text'
-      changes.push(`输出格式 → ${updates.outputFormat}`)
+    const routeTouched = ['channel', 'scene', 'target_id', 'targetId', 'group_id', 'groupId']
+      .some((key) => args[key] !== undefined)
+    if (routeTouched) {
+      const route = resolveTaskRoute(args, userId, task)
+      if (route.channel !== task.channel) {
+        updates.channel = route.channel
+        changes.push(`通道 → ${route.channel}`)
+      }
+      if (route.scene !== task.scene) {
+        updates.scene = route.scene
+        changes.push(`场景 → ${route.scene}`)
+      }
+      if (route.targetId !== task.targetId) {
+        updates.targetId = route.targetId
+        changes.push(`目标 → ${route.targetId}`)
+      }
     }
 
-    // 更新调度规则：schedule_type + schedule_config 优先，其次 schedule 字符串
     if (args.schedule_type !== undefined || args.schedule_config !== undefined) {
-      if (!args.schedule_type || !args.schedule_config || typeof args.schedule_config !== 'object') {
+      if (!args.schedule_type || !args.schedule_config || typeof args.schedule_config !== 'object' || Array.isArray(args.schedule_config)) {
         return '更新失败：修改调度需要同时提供 schedule_type 和 schedule_config'
       }
-      const built = buildScheduleFromConfig(String(args.schedule_type), args.schedule_config)
-      parsed = parseSchedule(built.schedule)
+      const built = buildScheduleFromConfig(String(args.schedule_type), args.schedule_config, {
+        timezone: targetTimezone,
+        now,
+      })
+      parsed = parseSchedule(built.schedule, { timezone: targetTimezone, now })
       applyParsedToUpdates(updates, parsed, built.schedule)
-      if (built.endTime !== undefined) {
-        updates.endTime = built.endTime
-      }
+      if (built.endTime !== undefined) updates.endTime = built.endTime
       changes.push(`调度规则 → "${built.schedule}"`)
       scheduleChanged = true
     } else if (args.schedule !== undefined && typeof args.schedule === 'string' && args.schedule.trim()) {
-      parsed = parseSchedule(args.schedule.trim())
+      parsed = parseSchedule(args.schedule.trim(), { timezone: targetTimezone, now })
       applyParsedToUpdates(updates, parsed, args.schedule.trim())
       changes.push(`调度规则 → "${args.schedule.trim()}"`)
       scheduleChanged = true
     }
 
-    if (scheduleChanged && parsed) {
-      // 重新计算下次执行时间
-      const updatedTask = { ...task, ...updates }
-      const nextRunSeconds = calculateNextRun(updatedTask as any)
+    if (scheduleChanged) {
+      if (!parsed) parsed = parsedScheduleFromTask({ ...task, ...updates, timezone: targetTimezone } as CronTask)
+      const updatedTaskForCalc = { ...task, ...updates, timezone: targetTimezone } as CronTask
+      const nextRunSeconds = calculateNextRun(updatedTaskForCalc, now)
       updates.nextRunAt = nextRunSeconds * 1000
-
-      // 如果任务之前被用户暂停，但修改了调度规则，重新启用
       if (!task.enabled) {
         updates.enabled = true
         changes.push('状态 → 重新启用')
       }
-
-      // 清空终态（completed/expired → 重新激活）
       updates.status = null
     }
 
     if (Object.keys(updates).length === 0) {
-      return '⚠️ 没有提供任何要修改的内容。可以修改：名称(name)、调度规则(schedule 或 schedule_type+schedule_config)、提示词(prompt)、静默模式(silent)、输出格式(output_format)'
+      return '⚠️ 没有提供任何要修改的内容。可以修改：名称(name)、调度规则(schedule 或 schedule_type+schedule_config)、提示词(prompt)、静默模式(silent)、输出格式(output_format)、模式(mode)、时区(timezone)、路由(channel/scene/target_id)'
     }
 
     if (scheduleChanged) {
-      // 取消旧的 pending 执行，避免旧调度残留触发
       cancelPendingByTask(task.id)
     }
 
     updateTask(task.id, updates)
+    const updatedTask = { ...task, ...updates, status: undefined } as CronTask
 
     if (scheduleChanged && parsed) {
-      // 重建 Execution 并注册引擎，使更新立即生效
-      createFirstExecution(
-        { ...task, ...updates, status: undefined } as CronTask,
-        parsedToScheduleConfig(parsed),
-      )
+      createFirstExecution(updatedTask, parsedToScheduleConfig(parsed))
     } else {
-      // 非调度修改：刷新引擎任务缓存
-      getCronEngine().registerTask(buildEngineTaskFromCronTask({ ...task, ...updates } as CronTask))
+      const updatedEngineTask = buildEngineTaskFromCronTask(updatedTask)
+      refreshPendingExecutionSnapshots(updatedEngineTask)
+      getCronEngine().registerTask(updatedEngineTask)
     }
 
     logger.logSystem('cron.task_updated', {
@@ -1069,16 +1239,10 @@ async function updateScheduledTask(
 /**
  * 删除定时任务（含执行记录与引擎缓存清理）
  */
-async function deleteScheduledTask(userId: string, taskIdOrPrefix: string): Promise<string> {
-  const task = findUserTask(userId, taskIdOrPrefix)
-  if (!task) {
-    return '❌ 任务不存在，请检查任务 ID'
-  }
-
+async function deleteScheduledTask(userId: string, task: CronTask): Promise<string> {
   const taskName = task.name
   const taskId = task.id
 
-  // 先清执行记录（含 pending），再删任务，最后注销引擎缓存
   deleteExecutionsByTask(taskId)
   deleteTask(taskId)
   getCronEngine().unregisterTask(taskId)
@@ -1095,17 +1259,12 @@ async function deleteScheduledTask(userId: string, taskIdOrPrefix: string): Prom
 
 // ============ 暂停 / 恢复（单工具 + 批量共用核心） ============
 
-/** 暂停/恢复核心结果（message 为短文案，供批量结果行复用） */
 interface PauseResumeCoreResult {
   success: boolean
   message: string
-  /** 是否执行了实际变更（false 表示幂等提示，如"已经是暂停状态"） */
   changed: boolean
 }
 
-/**
- * 暂停任务核心：终态拒绝 → 置 enabled=false → 取消 pending → 注销引擎
- */
 function pauseTaskCore(task: CronTask): PauseResumeCoreResult {
   if (task.status) {
     return { success: false, message: '任务已终态，无需暂停', changed: false }
@@ -1115,9 +1274,7 @@ function pauseTaskCore(task: CronTask): PauseResumeCoreResult {
   }
 
   updateTask(task.id, { enabled: false })
-  // 取消 pending 执行，修复"暂停后仍触发一次"
   cancelPendingByTask(task.id)
-  // 注销引擎缓存，确保缓冲中的执行记录一并移除
   getCronEngine().unregisterTask(task.id)
 
   logger.logSystem('cron.task_paused', {
@@ -1130,9 +1287,6 @@ function pauseTaskCore(task: CronTask): PauseResumeCoreResult {
   return { success: true, message: '已暂停', changed: true }
 }
 
-/**
- * 恢复任务核心：终态拒绝 → 重算下次执行 → 重建 Execution → 注册引擎
- */
 function resumeTaskCore(task: CronTask): PauseResumeCoreResult {
   if (task.status) {
     return { success: false, message: '已完成的单次任务无法恢复，请修改调度规则', changed: false }
@@ -1142,33 +1296,22 @@ function resumeTaskCore(task: CronTask): PauseResumeCoreResult {
   }
 
   try {
-    const updates: Record<string, any> = { enabled: true }
+    const now = Date.now()
+    const parsed = parsedScheduleFromTask(task)
+    const nextRunSeconds = calculateNextRun(task, now)
+    const updates = { enabled: true, nextRunAt: nextRunSeconds * 1000 }
 
-    let nextRunSeconds: number
-    try {
-      nextRunSeconds = calculateNextRun({ ...task, ...updates } as any)
-    } catch {
-      // 计算失败（如 at 类型时间已过），重置为 every 1d 避免任务失效
-      updates.scheduleType = 'every'
-      updates.scheduleInterval = 86400
-      updates.scheduleAt = undefined
-      updates.scheduleCron = undefined
-      nextRunSeconds = calculateNextRun({ ...task, ...updates } as any)
-    }
-    updates.nextRunAt = nextRunSeconds * 1000
-
-    // 重建 Execution + 注册引擎（与 update 相同流程）
     cancelPendingByTask(task.id)
     updateTask(task.id, updates)
 
     const resumedTask = { ...task, ...updates } as CronTask
-    createFirstExecution(resumedTask, parsedToScheduleConfig(parsedScheduleFromTask(resumedTask)))
+    createFirstExecution(resumedTask, parsedToScheduleConfig(parsed))
 
     logger.logSystem('cron.task_resumed', {
       userId: task.userId,
       taskId: task.id,
       taskName: task.name,
-      scheduleType: (updates.scheduleType as string) || task.scheduleType,
+      scheduleType: task.scheduleType,
     })
 
     return { success: true, message: '已恢复', changed: true }
@@ -1178,38 +1321,15 @@ function resumeTaskCore(task: CronTask): PauseResumeCoreResult {
   }
 }
 
-/**
- * 暂停定时任务
- */
-async function pauseScheduledTask(userId: string, taskIdOrPrefix: string): Promise<string> {
-  const task = findUserTask(userId, taskIdOrPrefix)
-  if (!task) {
-    return '❌ 任务不存在，请检查任务 ID'
-  }
-
+async function pauseScheduledTask(userId: string, task: CronTask): Promise<string> {
   const result = pauseTaskCore(task)
-
-  if (!result.success) {
-    return `⚠️ 任务「${task.name}」${result.message}`
-  }
-  if (!result.changed) {
-    return `⚠️ 任务「${task.name}」${result.message}`
-  }
-
+  if (!result.success) return `⚠️ 任务「${task.name}」${result.message}`
+  if (!result.changed) return `⚠️ 任务「${task.name}」${result.message}`
   return `⏸️ 已暂停任务「${task.name}」\n💡 对我说"恢复任务 ${task.id.slice(0, 8)}"可以重新启用`
 }
 
-/**
- * 恢复定时任务
- */
-async function resumeScheduledTask(userId: string, taskIdOrPrefix: string): Promise<string> {
-  const task = findUserTask(userId, taskIdOrPrefix)
-  if (!task) {
-    return '❌ 任务不存在，请检查任务 ID'
-  }
-
+async function resumeScheduledTask(userId: string, task: CronTask): Promise<string> {
   const result = resumeTaskCore(task)
-
   if (result.message === '已完成的单次任务无法恢复，请修改调度规则') {
     return `⚠️ ${result.message}`
   }
@@ -1219,7 +1339,6 @@ async function resumeScheduledTask(userId: string, taskIdOrPrefix: string): Prom
   if (!result.changed) {
     return `⚠️ 任务「${task.name}」${result.message}`
   }
-
   return `✅ 已恢复任务「${task.name}」`
 }
 
@@ -1316,16 +1435,10 @@ function applyScheduleChangeAndRebuild(
   parsed: ParsedSchedule,
 ): void {
   const merged = { ...task, ...updates } as CronTask
-
-  // 重算下次执行时间
-  const nextRunSeconds = calculateNextRun(merged as any)
+  const nextRunSeconds = calculateNextRun(merged, Date.now())
   updates.nextRunAt = nextRunSeconds * 1000
-
-  // 修改调度 = 重新激活：清空终态；用户暂停的任务恢复启用
   updates.status = null
-  if (!task.enabled) {
-    updates.enabled = true
-  }
+  if (!task.enabled) updates.enabled = true
 
   cancelPendingByTask(task.id)
   updateTask(task.id, updates)
@@ -1362,7 +1475,9 @@ async function batchCreateScheduledTasks(userId: string, args: Record<string, an
         name: core.taskName ?? fallbackName,
         success: core.success,
         message: core.success
-          ? `创建成功，下次执行：${core.nextRunAt ? formatTimestamp(core.nextRunAt) : '—'}`
+          ? core.deduplicated
+            ? core.message
+            : `创建成功，下次执行：${core.nextRunAt ? formatTimestamp(core.nextRunAt, core.timezone) : '—'}`
           : core.message,
       })
     } catch (error) {
@@ -1433,9 +1548,40 @@ async function batchUpdateScheduledTasks(userId: string, args: Record<string, an
           updates.silent = Boolean(shared.silent)
           changes.push(`静默模式 → ${updates.silent ? '是' : '否'}`)
         }
-        if (shared.output_format !== undefined) {
-          updates.outputFormat = shared.output_format === 'voice' ? 'voice' : 'text'
+        const sharedOutput = parseOutputFormatArg(shared)
+        if (sharedOutput.error) {
+          results.push({ taskId: task.id, name: task.name, success: false, message: sharedOutput.error })
+          continue
+        }
+        if (sharedOutput.value !== undefined) {
+          updates.outputFormat = sharedOutput.value
           changes.push(`输出格式 → ${updates.outputFormat}`)
+        }
+        if (shared.mode !== undefined) {
+          const sharedMode = parseModeArg(shared, task.mode)
+          if (sharedMode.error) {
+            results.push({ taskId: task.id, name: task.name, success: false, message: sharedMode.error })
+            continue
+          }
+          updates.mode = sharedMode.value
+          changes.push(`执行模式 → ${updates.mode}`)
+        }
+        if (shared.timezone !== undefined) {
+          const tz = normalizeTimezone(shared.timezone)
+          if (tz !== task.timezone) {
+            updates.timezone = tz
+            changes.push(`时区 → ${tz}`)
+            if (task.scheduleType === 'cron') scheduleChanged = true
+          }
+        }
+        if (shared.tools !== undefined) {
+          const toolsResult = normalizeToolsArg(shared.tools)
+          if (toolsResult.error) {
+            results.push({ taskId: task.id, name: task.name, success: false, message: toolsResult.error })
+            continue
+          }
+          updates.tools = toolsResult.value ?? []
+          changes.push('工具已更新')
         }
       }
 
@@ -1454,8 +1600,12 @@ async function batchUpdateScheduledTasks(userId: string, args: Record<string, an
             })
             continue
           }
-          const built = buildScheduleFromConfig(String(entry.schedule_type), entry.schedule_config)
-          parsed = parseSchedule(built.schedule)
+          const entryTimezone = updates.timezone ?? task.timezone ?? DEFAULT_TIMEZONE
+          const built = buildScheduleFromConfig(String(entry.schedule_type), entry.schedule_config, {
+            timezone: entryTimezone,
+            now: Date.now(),
+          })
+          parsed = parseSchedule(built.schedule, { timezone: entryTimezone, now: Date.now() })
           applyParsedToUpdates(updates, parsed, built.schedule)
           if (built.endTime !== undefined) {
             updates.endTime = built.endTime
@@ -1508,16 +1658,17 @@ async function batchUpdateScheduledTasks(userId: string, args: Record<string, an
       }
 
       if (scheduleChanged) {
-        // 平移/改调度：重算 next_run + 重建 Execution（parsed 缺失时从合并字段反推）
         applyScheduleChangeAndRebuild(
           task,
           updates,
           parsed ?? parsedScheduleFromTask({ ...task, ...updates } as CronTask),
         )
       } else {
-        // 非调度修改：落库并刷新引擎缓存
         updateTask(task.id, updates)
-        getCronEngine().registerTask(buildEngineTaskFromCronTask({ ...task, ...updates } as CronTask))
+        const updatedTask = { ...task, ...updates } as CronTask
+        const updatedEngineTask = buildEngineTaskFromCronTask(updatedTask)
+        refreshPendingExecutionSnapshots(updatedEngineTask)
+        getCronEngine().registerTask(updatedEngineTask)
       }
 
       logger.logSystem('cron.task_updated', {
@@ -1626,7 +1777,13 @@ async function batchPauseResumeScheduledTasks(userId: string, args: Record<strin
 // ============ 新架构引擎集成 ============
 
 import { getCronEngine } from './engine'
-import { createExecution, computeNextExecutionTime, cancelPendingByTask, deleteExecutionsByTask } from './engine/processor'
+import {
+  createExecution,
+  computeNextExecutionTime,
+  cancelPendingByTask,
+  deleteExecutionsByTask,
+  refreshPendingExecutionSnapshots,
+} from './engine/processor'
 import type { ScheduleConfig, Task as EngineTask } from './engine/types'
 
 /**
@@ -1656,6 +1813,11 @@ function buildEngineTaskFromCronTask(task: CronTask): EngineTask {
     nextRunAt: task.nextRunAt,
     runCount: task.runCount,
     silent: task.silent,
+    mode: task.mode,
+    timezone: task.timezone,
+    channel: task.channel,
+    scene: task.scene,
+    targetId: task.targetId,
   }
 }
 
@@ -1670,12 +1832,12 @@ function buildEngineTaskFromCronTask(task: CronTask): EngineTask {
  */
 export function createFirstExecution(
   task: CronTask,
-  parsedSchedule: ScheduleConfig
+  parsedSchedule: ScheduleConfig,
+  maxRetries: number = 2,
 ): void {
   const engine = getCronEngine()
 
-  // 构建引擎 Task 对象
-  const engineTask = {
+  const engineTask: EngineTask = {
     id: task.id,
     userId: task.userId,
     name: task.name,
@@ -1686,13 +1848,27 @@ export function createFirstExecution(
     tools: task.tools,
     outputFormat: task.outputFormat,
     enabled: task.enabled,
+    status: task.status,
     endTime: task.endTime,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
+    scheduleType: task.scheduleType,
+    scheduleCron: task.scheduleCron,
+    scheduleInterval: task.scheduleInterval,
+    scheduleAt: task.scheduleAt != null ? task.scheduleAt * 1000 : undefined,
+    nextRunAt: task.nextRunAt,
+    runCount: task.runCount,
+    silent: task.silent,
+    mode: task.mode,
+    timezone: task.timezone,
+    channel: task.channel,
+    scene: task.scene,
+    targetId: task.targetId,
   }
 
-  // 计算首次执行时间
-  const firstExecTime = computeNextExecutionTime(engineTask, Date.now())
+  // 首次执行时间以落库的 nextRunAt 为准；缺失时再计算
+  const firstExecTime = task.nextRunAt
+    ?? computeNextExecutionTime(engineTask, Date.now())
   if (firstExecTime) {
     createExecution({
       taskId: task.id,
@@ -1704,19 +1880,31 @@ export function createFirstExecution(
       prompt: task.prompt,
       tools: task.tools ? JSON.stringify(task.tools) : undefined,
       outputFormat: task.outputFormat,
+      mode: task.mode,
+      timezone: task.timezone,
+      channel: task.channel,
+      scene: task.scene,
+      targetId: task.targetId,
+      silent: task.silent === true,
       attempts: 0,
-      maxRetries: 2,
+      maxRetries,
     })
   }
 
-  // 注册到引擎
   engine.registerTask(engineTask)
 }
 
 /**
  * 解析后的调度转引擎 ScheduleConfig
  */
-export function parsedToScheduleConfig(parsed: { type: string; cron?: string; interval?: number; at?: number }): ScheduleConfig {
+export function parsedToScheduleConfig(parsed: {
+  type: string
+  cron?: string
+  interval?: number
+  at?: number
+  trigger?: string
+  timezone?: string
+}): ScheduleConfig {
   switch (parsed.type) {
     case 'at':
       return { type: 'oneTime', at: parsed.at }
