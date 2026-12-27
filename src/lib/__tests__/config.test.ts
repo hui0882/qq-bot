@@ -1,5 +1,5 @@
 /**
- * ConfigManager 密钥脱敏与更新语义单元测试（全离线）
+ * ConfigManager QQBot / AI / TTS 真实配置读取与更新语义单元测试（全离线）
  *
  * 通过 mock fs/chokidar/DB/调度器，确保测试绝不读写真实 data/config.json，
  * 也不初始化真实数据库或定时任务。
@@ -66,38 +66,85 @@ beforeEach(() => {
   fsState.writes.length = 0
 })
 
-describe('ConfigManager.getMaskedConfig', () => {
-  it('qqbot.clientSecret 非空时返回脱敏占位符，getConfig 仍保留真实值', async () => {
+describe('ConfigManager.getConfig 返回真实 QQBot 配置', () => {
+  it('返回真实的 appId 与 clientSecret（不再脱敏），修改返回值不污染内部配置', async () => {
     const mod = await loadConfigModule({
       channel: { active: 'qqbot', switcherEnabled: false },
       qqbot: { appId: 'fake-app-id', clientSecret: 'fake-client-secret' },
     })
 
-    const masked = mod.configManager.getMaskedConfig()
+    const current = mod.configManager.getConfig()
 
     expect(mod.MASKED_SECRET).toBe('••••••••')
-    expect(masked.qqbot.clientSecret).toBe('••••••••')
-    expect(masked.qqbot.clientSecret).not.toBe('fake-client-secret')
-    expect(masked.qqbot.appId).toBe('fake-app-id')
-    expect(JSON.stringify(masked)).not.toContain('fake-client-secret')
+    expect(current.qqbot).toEqual({
+      appId: 'fake-app-id',
+      clientSecret: 'fake-client-secret',
+    })
+    expect(current.qqbot.clientSecret).not.toBe(mod.MASKED_SECRET)
 
-    // 脱敏返回值不应污染内部真实配置
-    expect(mod.configManager.getConfig().qqbot.clientSecret).toBe('fake-client-secret')
-    masked.qqbot.clientSecret = 'tampered'
+    // 调用方修改返回的 qqbot 副本不应污染内部真实配置
+    current.qqbot.clientSecret = 'tampered'
     expect(mod.configManager.getConfig().qqbot.clientSecret).toBe('fake-client-secret')
     mod.configManager.destroy()
   })
 
-  it('clientSecret 为空或纯空白时保持空字符串，不显示掩码', async () => {
+  it('clientSecret 为空时返回空字符串，其他敏感字段保持原有真实返回值', async () => {
     const mod = await loadConfigModule({
-      qqbot: { appId: 'fake-app-id', clientSecret: '   ' },
+      qqbot: { appId: 'fake-app-id', clientSecret: '' },
+      ws: { token: 'fake-ws-token' },
+      auth: { token: 'fake-auth-token' },
     })
 
-    expect(mod.configManager.getMaskedConfig().qqbot.clientSecret).toBe('')
+    const config = mod.configManager.getConfig()
+
+    expect(config.qqbot).toEqual({ appId: 'fake-app-id', clientSecret: '' })
+    expect(config.ws.token).toBe('fake-ws-token')
+    expect(config.auth.token).toBe('fake-auth-token')
     mod.configManager.destroy()
   })
 
-  it('isMaskedSecretValue 识别历史 *** 与当前圆点掩码，不误判明文/空值', async () => {
+  it('返回 ai 与 tts 的完整真实配置（apiKey 不掩码），并隔离返回副本', async () => {
+    const aiConfig = {
+      enabled: true,
+      baseUrl: 'https://ai.example.test/v1',
+      apiKey: 'fake-ai-api-key',
+      model: 'fake-ai-model',
+      maxTokens: 4096,
+      temperature: 0.3,
+      maxContextRounds: 12,
+      defaultReplyType: 'voice' as const,
+      debugContext: true,
+      fileReplyEnabled: false,
+      systemPrompt: 'fake system prompt',
+    }
+    const ttsConfig = {
+      enabled: true,
+      apiUrl: 'https://tts.example.test/v1/chat/completions',
+      apiKey: 'fake-tts-api-key',
+      model: 'fake-tts-model',
+      voice: 'fake-voice',
+      style: 'fake-style',
+      format: 'mp3' as const,
+    }
+    const mod = await loadConfigModule({ ai: aiConfig, tts: ttsConfig })
+
+    const current = mod.configManager.getConfig()
+
+    expect(current.ai).toEqual(aiConfig)
+    expect(current.tts).toEqual(ttsConfig)
+    expect(current.ai.apiKey).toBe('fake-ai-api-key')
+    expect(current.tts.apiKey).toBe('fake-tts-api-key')
+    expect(current.ai.apiKey).not.toBe(mod.MASKED_SECRET)
+    expect(current.tts.apiKey).not.toBe(mod.MASKED_SECRET)
+
+    current.ai.apiKey = 'tampered-ai-key'
+    current.tts.apiKey = 'tampered-tts-key'
+    expect(mod.configManager.getConfig().ai.apiKey).toBe('fake-ai-api-key')
+    expect(mod.configManager.getConfig().tts.apiKey).toBe('fake-tts-api-key')
+    mod.configManager.destroy()
+  })
+
+  it('isMaskedSecretValue 识别历史 *** 与圆点掩码，不误判明文/空值', async () => {
     const mod = await loadConfigModule({})
 
     expect(mod.isMaskedSecretValue('***')).toBe(true)
@@ -133,10 +180,71 @@ describe('ConfigManager.updateConfig 对 qqbot.clientSecret 的保留与更新',
       qqbot: { clientSecret: '' },
     } as Partial<PlatformConfig>)
     expect(mod.configManager.getConfig().qqbot.clientSecret).toBe('')
-    expect(mod.configManager.getMaskedConfig().qqbot.clientSecret).toBe('')
 
     expect(fsState.writes.length).toBe(3)
     expect(fsState.writes.every((w) => w.path.endsWith('data/config.json'))).toBe(true)
+    expect(fsState.writes[2].data).toContain('"clientSecret": ""')
+    mod.configManager.destroy()
+  })
+})
+
+describe('ConfigManager.updateConfig 对 ai/tts 的保留、更新与清空', () => {
+  it('修改其他字段保留原 apiKey；提交新明文时更新；空字符串时清空并落盘', async () => {
+    const mod = await loadConfigModule({
+      ai: {
+        enabled: true,
+        baseUrl: 'https://ai.example.test/v1',
+        apiKey: 'fake-ai-api-key',
+        model: 'fake-ai-model',
+        maxTokens: 4096,
+        temperature: 0,
+        maxContextRounds: 12,
+        defaultReplyType: 'text',
+        debugContext: false,
+        fileReplyEnabled: false,
+        systemPrompt: 'fake system prompt',
+      },
+      tts: {
+        enabled: true,
+        apiUrl: 'https://tts.example.test/v1',
+        apiKey: 'fake-tts-api-key',
+        model: 'fake-tts-model',
+        voice: 'fake-voice',
+        style: 'fake-style',
+        format: 'wav',
+      },
+    })
+
+    mod.configManager.updateConfig({
+      ai: { model: 'fake-ai-model-updated', temperature: 0 },
+      tts: { voice: 'fake-voice-updated' },
+    } as Partial<PlatformConfig>)
+    expect(mod.configManager.getConfig().ai.apiKey).toBe('fake-ai-api-key')
+    expect(mod.configManager.getConfig().tts.apiKey).toBe('fake-tts-api-key')
+    expect(mod.configManager.getConfig().ai.model).toBe('fake-ai-model-updated')
+    expect(mod.configManager.getConfig().ai.temperature).toBe(0)
+    expect(mod.configManager.getConfig().tts.voice).toBe('fake-voice-updated')
+
+    mod.configManager.updateConfig({
+      ai: { apiKey: 'new-fake-ai-key' },
+      tts: { apiKey: 'new-fake-tts-key' },
+    } as Partial<PlatformConfig>)
+    expect(mod.configManager.getConfig().ai.apiKey).toBe('new-fake-ai-key')
+    expect(mod.configManager.getConfig().tts.apiKey).toBe('new-fake-tts-key')
+
+    mod.configManager.updateConfig({
+      ai: { apiKey: '' },
+      tts: { apiKey: '' },
+    } as Partial<PlatformConfig>)
+    expect(mod.configManager.getConfig().ai.apiKey).toBe('')
+    expect(mod.configManager.getConfig().tts.apiKey).toBe('')
+
+    expect(fsState.writes.length).toBe(3)
+    const persisted = JSON.parse(fsState.writes[2].data)
+    expect(persisted.ai.apiKey).toBe('')
+    expect(persisted.tts.apiKey).toBe('')
+    expect(persisted.ai.model).toBe('fake-ai-model-updated')
+    expect(persisted.tts.voice).toBe('fake-voice-updated')
     mod.configManager.destroy()
   })
 })

@@ -4,10 +4,10 @@ import { join } from 'path'
 import type { PlatformConfig, CommandDefinition } from '@/types/napcat'
 import { initializeDatabase } from './db/init'
 
-/** 配置接口返回给前端的密钥脱敏占位符（与设置页展示风格一致） */
+/** 历史配置接口使用过的密钥脱敏占位符；POST 仍对意外回传的占位符做防覆盖保护 */
 export const MASKED_SECRET = '••••••••'
 
-/** 判断提交值是否为脱敏占位符（兼容历史 '***' 与当前圆点掩码） */
+/** 判断提交值是否为历史脱敏占位符（兼容 '***' 与圆点掩码） */
 export function isMaskedSecretValue(value: unknown): boolean {
   return value === '***' || value === MASKED_SECRET
 }
@@ -313,7 +313,13 @@ class ConfigManager {
   }
 
   getConfig(): PlatformConfig {
-    return { ...this.config }
+    // 返回浅拷贝并为敏感配置分区创建独立副本，避免调用方修改污染内部真实配置
+    return {
+      ...this.config,
+      qqbot: { ...this.config.qqbot },
+      tts: { ...this.config.tts },
+      ai: { ...this.config.ai },
+    }
   }
 
   updateConfig(partial: Partial<PlatformConfig>): void {
@@ -351,18 +357,6 @@ class ConfigManager {
     this.listeners.push(listener)
     return () => {
       this.listeners = this.listeners.filter((l) => l !== listener)
-    }
-  }
-
-  getMaskedConfig(): PlatformConfig {
-    // qqbot.clientSecret 不在 GET /api/config 中明文返回；前端提交掩码时由 POST 路由保留原值
-    const clientSecret = this.config.qqbot?.clientSecret
-    return {
-      ...this.config,
-      qqbot: {
-        ...this.config.qqbot,
-        clientSecret: typeof clientSecret === 'string' && clientSecret.trim() ? MASKED_SECRET : '',
-      },
     }
   }
 
