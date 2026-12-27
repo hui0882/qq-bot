@@ -98,9 +98,21 @@ describe('Cron Store', () => {
       { name: 'silent' },
       { name: 'retry_count' },
       { name: 'status' },
+      { name: 'mode' },
+      { name: 'timezone' },
+      { name: 'channel' },
+      { name: 'scene' },
+      { name: 'target_id' },
+      { name: 'idempotency_key' },
       { name: 'created_at' },
       { name: 'updated_at' },
     ]
+    const fullExecutionColumns = [
+      'id', 'task_id', 'user_id', 'scheduled_at', 'started_at', 'completed_at',
+      'status', 'schedule_type', 'task_name', 'prompt', 'tools', 'output_format',
+      'mode', 'timezone', 'channel', 'scene', 'target_id', 'silent', 'result',
+      'error', 'duration', 'attempts', 'max_retries', 'created_at',
+    ].map((name) => ({ name }))
 
     it('旧库缺少 end_time 等列时应对缺失列执行 ALTER TABLE ADD COLUMN', () => {
       vi.mocked(db.pragma).mockReturnValueOnce(oldColumns as any)
@@ -120,7 +132,9 @@ describe('Cron Store', () => {
     })
 
     it('新库已包含全部列时不应产生任何 ALTER TABLE', () => {
-      vi.mocked(db.pragma).mockReturnValueOnce(fullColumns as any)
+      vi.mocked(db.pragma)
+        .mockReturnValueOnce(fullColumns as any)
+        .mockReturnValueOnce(fullExecutionColumns as any)
 
       initCronTables()
 

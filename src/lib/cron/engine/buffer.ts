@@ -3,7 +3,7 @@
  *
  * 基于最小堆实现的预取缓冲队列，按 scheduledAt 排序。
  * 核心特性：
- * - 固定大小（默认 15 条）
+ * - 固定大小（默认 25 条，覆盖单用户 20 个活跃任务并留余量）
  * - 存储的是 Execution（不是 Task）
  * - 每个 Task 在缓冲里最多只有 1 条 pending Execution
  * - 执行完一条后，计算该 Task 的下一条 Execution 入堆补充
@@ -27,8 +27,13 @@ export class PreFetchBuffer {
   /** 最大容量 */
   private readonly capacity: number
 
-  constructor(capacity: number = 15) {
+  constructor(capacity: number = 25) {
     this.capacity = capacity
+  }
+
+  /** 最大容量（供状态/测试读取） */
+  get maxSize(): number {
+    return this.capacity
   }
 
   /**

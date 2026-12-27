@@ -50,6 +50,13 @@ vi.mock('../engine/finalize', () => ({
   finalizeExecution: vi.fn(),
 }))
 
+vi.mock('../engine/lease', () => ({
+  acquireOrRenewLease: vi.fn(() => true),
+  releaseLease: vi.fn(),
+  DEFAULT_LEASE_NAME: 'cron_engine',
+  DEFAULT_LEASE_TTL_MS: 30_000,
+}))
+
 // Import after mocking
 import { CronEngine, getCronEngine } from '../engine/scheduler'
 import { executeTask } from '../engine/executor'
@@ -604,7 +611,7 @@ describe('CronEngine - 引擎 tick 调度（TC-ENGINE）', () => {
     expect(buffered).toHaveLength(1)
     expect(buffered[0].id).toBe('exec-4')
     const { logger } = await import('../../logger')
-    expect(logger.logSystem).toHaveBeenCalledWith('CronEngine: concurrency_limit', expect.objectContaining({ executionId: 'exec-4' }))
+    expect(logger.logSystem).toHaveBeenCalledWith('CronEngine: concurrency_limit', expect.objectContaining({ running: 3, maxConcurrent: 3 }))
   })
 
   it('TC-ENGINE-004: 缓冲满时 refill 跳过剩余任务，不溢出容量', async () => {
@@ -813,5 +820,53 @@ describe('CronEngine - rowToTask 类型映射', () => {
   it('getBufferedExecutions 应该返回缓冲内容', () => {
     const buffered = engine.getBufferedExecutions()
     expect(buffered).toEqual([])
+  })
+})
+
+describe('CronEngine v2 缓冲/租约/日志回归', () => {
+  let engine: CronEngine
+
+  beforeEach(() => {
+    (globalThis as any).__napcatCronEngine = undefined
+    engine = new CronEngine()
+  })
+
+  afterEach(() => {
+    engine.stop()
+  })
+
+  it('默认 bufferSize >= 20 个活跃任务额度，避免第 16-20 个任务饥饿', () => {
+    const buffer = (engine as unknown as { buffer: { maxSize: number } }).buffer
+    expect(buffer.maxSize).toBeGreaterThanOrEqual(20)
+  })
+
+  it('无待执行任务 tick 不再每 10s 刷 CronEngine: buffer_refilled 日志', async () => {
+    const { logger } = await import('../../logger')
+    engine.start()
+    vi.mocked(logger.logSystem).mockClear()
+
+    await (engine as unknown as { tick: () => Promise<void> }).tick()
+
+    expect(logger.logSystem).not.toHaveBeenCalledWith(
+      'CronEngine: buffer_refilled',
+      expect.anything(),
+    )
+  })
+
+  it('未抢到 SQLite 租约的实例进入 standby，不巡检/不执行', async () => {
+    const lease = await import('../engine/lease')
+    const { logger } = await import('../../logger')
+    vi.mocked(lease.acquireOrRenewLease).mockReturnValue(false)
+    vi.mocked(logger.logSystem).mockClear()
+    try {
+      engine.start()
+      expect(engine.getStatus().leaseOwned).toBe(false)
+
+      await (engine as unknown as { tick: () => Promise<void> }).tick()
+      expect(engine.getStatus().leaseOwned).toBe(false)
+      expect(logger.logSystem).toHaveBeenCalledWith('CronEngine: lease_held_by_other', expect.anything())
+    } finally {
+      vi.mocked(lease.acquireOrRenewLease).mockReturnValue(true)
+    }
   })
 })

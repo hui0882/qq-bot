@@ -1,252 +1,94 @@
 /**
- * 定时任务引擎 - 执行器（新架构）
+ * 定时任务引擎 - 执行器（v2 双模式）
  *
- * 负责执行 TaskExecution：构建 AI 上下文 → 调用 AI → 发送结果给用户。
- * 支持超时控制、静默标记、消息发送重试。
- *
- * 重试边界（P9 修复）：
- * - LLM 调用重试已收口在 callLLM 内部（首次 + 5 次指数退避），执行器不再套一层
- * - 执行器只保留消息发送层重试（SEND_MAX_RETRIES）
- * - LLM 最终失败直接抛出，本次 Execution 判为失败，由 finalize 统一收尾
+ * - mode='reminder'：零 LLM，直接按持久化路由发送 prompt
+ * - mode='agent'：复用 runToolLoop 真实多步工具调用，按任务声明/默认业务工具解析合法 ToolDefinition[]
+ * - 路由来自任务/执行快照（channel/scene/target_id），不再硬编码 private
+ * - AbortController 统一超时中止底层 LLM 请求
+ * - 失败结果携带 retryable / rateLimited / channelUnavailable 供 finalize 决策
  */
 
+import type { ToolDefinition } from '@/lib/ai/types'
 import type { TaskExecution, ExecutionResult } from './types'
+import { DEFAULT_TIMEZONE } from '../types'
 import { configManager } from '../../config'
 import { logger } from '../../logger'
 import { sendText, sendVoice } from '../../channel/sender'
-import { resolveEffectiveChannel } from '../../channel/policy'
-import { callLLM } from '../../ai/llm-client'
-import { extractTextToolCalls } from '../../ai/tool-call-recovery'
 import { getUserAIConfig } from '../../db/queries/ai'
 import { textToSpeech } from '../../tts'
+import { extractTextToolCalls } from '../../ai/tool-call-recovery'
+import { runToolLoop, MAX_TOOL_ROUNDS } from '../../ai/tool-loop'
+import { SCHOOL_TOOLS, executeSchoolTool } from '../../school/tools'
+import { formatZonedDateTime } from '../parser'
+import { resolveRouteForExecution, classifyExecutionError } from './route'
 import { unlinkSync } from 'fs'
 
-// ============ 常量配置 ============
-
-/** 默认执行超时时间（毫秒） */
 const DEFAULT_TIMEOUT = 60_000
-
-/** 消息发送级别最大重试次数 */
-const SEND_MAX_RETRIES = 3
-
-/** 重试基础等待时间（毫秒），按 attempt 递增 */
-const RETRY_BASE_DELAY = 2_000
-
-/** 静默标记 */
 const SILENT_MARKER = '[SILENT]'
 
-/** 可重试的错误关键词 */
-const RETRYABLE_ERRORS = [
-  'fetch failed',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'socket hang up',
-  'network',
-  'timeout',
-]
-
-// ============ 工具函数 ============
-
-/**
- * 延迟函数
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * 判断错误是否可重试（仅用于消息发送层）
- */
-function isRetryableError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return RETRYABLE_ERRORS.some(keyword =>
-    message.toLowerCase().includes(keyword.toLowerCase())
-  )
-}
-
-/**
- * 消息发送重试包装器
- */
-async function withSendRetry<T>(
-  fn: () => Promise<T>,
-  maxRetries: number,
-  name: string,
-  context: Record<string, unknown> = {},
-): Promise<T> {
-  let lastError: unknown
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn()
-    } catch (error) {
-      lastError = error
-      const errorMessage = error instanceof Error ? error.message : String(error)
-
-      const canRetry = isRetryableError(error)
-
-      logger.logSystem(`${name}: attempt_failed`, {
-        ...context,
-        attempt: attempt + 1,
-        maxAttempts: maxRetries + 1,
-        error: errorMessage,
-        canRetry,
-      })
-
-      if (!canRetry || attempt >= maxRetries) {
-        throw error
-      }
-
-      const delay = RETRY_BASE_DELAY * Math.pow(2, attempt)
-      logger.logSystem(`${name}: retrying`, {
-        ...context,
-        attempt: attempt + 1,
-        delay,
-      })
-      await sleep(delay)
-    }
-  }
-
-  throw lastError
-}
-
-// ============ 主执行函数 ============
-
-/**
- * 执行定时任务（新架构）
- *
- * 流程：
- * 1. 构建 AI 上下文（注入系统时间与任务元信息）
- * 2. 调用 AI（超时控制；重试由 callLLM 内部统一处理）
- * 2.5 剥离文本工具调用块（防泄露；剥离后正文为空视为静默不发送）
- * 3. 检查静默标记
- * 4. 发送结果给用户（带独立重试）
- * 5. 返回执行结果
- *
- * LLM 最终失败（含 429 限流）直接抛出 → 返回 failed 结果，
- * rateLimited 标记随结果传递给 finalize（用于失败通知文案）。
- */
-export async function executeTask(exec: TaskExecution): Promise<ExecutionResult> {
-  const startTime = Date.now()
-
-  try {
-    logger.logSystem('CronEngine.Executor: start', {
-      executionId: exec.id,
-      taskId: exec.taskId,
-      taskName: exec.taskName,
-    })
-
-    // 1. 构建 AI 上下文
-    const context = buildAIContext(exec)
-
-    // 2. 调用 AI（重试在 callLLM 内部）
-    const timeout = context.timeout || DEFAULT_TIMEOUT
-    const response = await callAIWithTimeout(context, timeout)
-
-    // 2.5 剥离文本工具调用块（部分模型把 tool_calls 以 <dots_function_call>
-    // 文本形式输出在 content 中；cron 场景不做恢复执行，只保证垃圾文本不出站）
-    const { cleanedContent, toolCalls } = extractTextToolCalls(response)
-
-    if (cleanedContent.length === 0) {
-      // 剥离后正文为空 → 视为静默：不发送消息，执行仍算成功
-      logger.logSystem('CronEngine.Executor: toolcall_only_response', {
-        executionId: exec.id,
-        taskId: exec.taskId,
-        taskName: exec.taskName,
-        rawLength: response.length,
-        recoveredToolCalls: toolCalls.length,
-      })
-
-      const duration = Date.now() - startTime
-      logger.logSystem('CronEngine.Executor: success', {
-        executionId: exec.id,
-        taskId: exec.taskId,
-        taskName: exec.taskName,
-        attempts: 1,
-        duration,
-        silent: true,
-      })
-
-      return {
-        status: 'success',
-        result: cleanedContent,
-        duration,
-        attempts: 1,
-      }
-    }
-
-    // 3. 检查静默标记并发送结果（带独立重试）
-    const silent = isSilentResponse(cleanedContent)
-    await sendResultWithRetry(exec, cleanedContent, silent)
-
-    const duration = Date.now() - startTime
-    logger.logSystem('CronEngine.Executor: success', {
-      executionId: exec.id,
-      taskId: exec.taskId,
-      taskName: exec.taskName,
-      attempts: 1,
-      duration,
-      silent,
-    })
-
-    return {
-      status: 'success',
-      result: cleanedContent,
-      duration,
-      attempts: 1,
-    }
-  } catch (error) {
-    const lastError = error instanceof Error ? error.message : String(error)
-    const rateLimited = (error as { rateLimited?: boolean } | null)?.rateLimited === true
-
-    const duration = Date.now() - startTime
-    logger.logSystem('CronEngine.Executor: failed', {
-      executionId: exec.id,
-      taskId: exec.taskId,
-      taskName: exec.taskName,
-      attempts: 1,
-      duration,
-      error: lastError,
-      rateLimited: rateLimited || undefined,
-    })
-
-    return {
-      status: 'failed',
-      error: lastError,
-      duration,
-      attempts: 1,
-      rateLimited: rateLimited || undefined,
-    }
-  }
-}
-
-// ============ AI 调用 ============
-
-/**
- * AI 上下文接口
- */
-interface AIContext {
+export interface AIContext {
   systemPrompt: string
   userId: string
-  tools?: string[]
+  tools: ToolDefinition[]
+  declaredTools?: string[]
   timeout?: number
+  timezone: string
+}
+
+function parseDeclaredTools(snapshot?: string): string[] | undefined {
+  if (!snapshot) return undefined
+  try {
+    const parsed = JSON.parse(snapshot)
+    if (!Array.isArray(parsed)) return undefined
+    const names = parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim())
+    return names.length > 0 ? [...new Set(names)] : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
- * 构建 AI 上下文
- *
- * 在通用定时任务指令之外注入（P8 修复）：
- * - 当前系统时间：让模型知道"现在几点"，时间计算以此为基准
- * - 任务元信息：任务名、调度类型、计划执行时间
+ * 解析 agent 模式可用的合法 ToolDefinition[]。
+ * 默认业务工具（学校查课表/电费/作业等）；显式声明时取交集；
+ * 递归定时任务工具一律不进入任务 Agent 可用集。
+ */
+export function resolveAgentTools(exec: TaskExecution): { tools: ToolDefinition[]; declaredTools?: string[] } {
+  const declaredTools = parseDeclaredTools(exec.tools)
+  if (!declaredTools) return { tools: [...SCHOOL_TOOLS] }
+
+  const available = new Map(SCHOOL_TOOLS.map((t) => [t.function.name, t]))
+  const allowed = SCHOOL_TOOLS.filter((t) => declaredTools.includes(t.function.name))
+  const filtered = declaredTools.filter((name) => !available.has(name))
+  if (filtered.length > 0) {
+    logger.logSystem('CronEngine.Executor: tools_filtered', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      requested: declaredTools,
+      filtered,
+      recursiveCronToolsExcluded: filtered.some((n) => /scheduled_task/.test(n)),
+    })
+  }
+  return { tools: allowed, declaredTools }
+}
+
+/**
+ * 构建 Agent 模式上下文（系统提示词 + 用户自定义提示词 + 任务元信息 + 合法工具定义）。
  */
 export function buildAIContext(exec: TaskExecution): AIContext {
   const config = configManager.getConfig()
+  const timezone = exec.timezone || DEFAULT_TIMEZONE
   const globalSystemPrompt = config.ai?.systemPrompt || '你是一个友好、有帮助的 AI 助手。请用中文回复。'
+  let userPrompt = ''
+  try {
+    userPrompt = getUserAIConfig(exec.userId)?.custom_system_prompt?.trim() || ''
+  } catch { /* 无用户配置时使用全局提示词 */ }
 
-  const systemParts: string[] = [
-    globalSystemPrompt,
+  const systemParts: string[] = [globalSystemPrompt]
+  if (userPrompt) {
+    systemParts.push('', '## 用户自定义提示词', userPrompt)
+  }
+  systemParts.push(
     '',
     '---',
     '## 定时任务执行',
@@ -259,174 +101,320 @@ export function buildAIContext(exec: TaskExecution): AIContext {
     '## 执行规则',
     '',
     '1. 直接执行任务，不要询问用户确认',
-    '2. 如果任务需要查询信息但结果为空，正常回复告知未找到结果',
-    '3. 如果任务执行成功且无需通知用户（如例行检查无异常），在回复末尾添加 [SILENT] 标记',
-    '4. 如果有重要信息需要告知用户，正常回复内容',
-  ]
-
-  // 注入系统时间与任务元信息
-  const now = new Date()
-  systemParts.push(
-    '',
-    `[系统时间: ${now.toLocaleString('zh-CN')}]`,
-    `[任务: ${exec.taskName} | 类型: ${exec.scheduleType} | 计划执行: ${new Date(exec.scheduledAt).toLocaleString('zh-CN')}]`,
+    '2. 需要查询信息时必须调用已提供的业务工具，可多步调用，直到得出最终结论',
+    '3. 如果任务需要查询信息但结果为空，正常回复告知未找到结果',
+    '4. 如果任务执行成功且无需通知用户（如例行检查无异常），在回复末尾添加 [SILENT] 标记',
+    '5. 如果有重要信息需要告知用户，正常回复内容',
+    '6. 禁止在定时任务执行过程中创建新的定时任务',
   )
 
+  systemParts.push(
+    '',
+    `[系统时间: ${formatZonedDateTime(Date.now(), timezone)}] [时区: ${timezone}]`,
+    `[任务: ${exec.taskName} | 类型: ${exec.scheduleType} | 模式: ${exec.mode || 'agent'} | 计划执行: ${formatZonedDateTime(exec.scheduledAt, timezone)}]`,
+  )
+
+  const { tools, declaredTools } = resolveAgentTools(exec)
   return {
     systemPrompt: systemParts.join('\n'),
     userId: exec.userId,
-    tools: exec.tools ? JSON.parse(exec.tools) : undefined,
+    tools,
+    declaredTools,
     timeout: DEFAULT_TIMEOUT,
+    timezone,
   }
 }
 
-/**
- * 调用 AI（带超时控制）
- *
- * 直接调用 callLLM（重试已在 client 内统一处理）。
- * LLM 最终失败时抛出错误；429 限流时错误对象携带 rateLimited 标记。
- */
-async function callAIWithTimeout(
-  context: AIContext,
-  timeout: number,
-): Promise<string> {
-  const config = configManager.getConfig()
-
-  if (!config.ai?.enabled) {
-    throw new Error('AI 未启用，请在配置中启用 AI')
-  }
-
-  const userAiConfig = getUserAIConfig(context.userId)
-
-  const baseUrl = userAiConfig?.base_url || config.ai.baseUrl
-  const apiKey = userAiConfig?.api_key || config.ai.apiKey
-  const model = userAiConfig?.model || config.ai.model
-
-  if (!baseUrl || !apiKey || !model) {
-    throw new Error('AI 配置不完整，请检查 baseUrl、apiKey、model')
-  }
-
-  const messages = [
-    { role: 'system' as const, content: context.systemPrompt },
-    { role: 'user' as const, content: '请执行定时任务。' },
-  ]
-
-  const result = await withTimeout(
-    callLLM({
-      messages,
-      config: {
-        baseUrl,
-        apiKey,
-        model,
-        maxTokens: userAiConfig?.max_tokens || config.ai.maxTokens || 2048,
-        temperature: userAiConfig?.temperature || config.ai.temperature || 0.7,
-      },
-      tools: context.tools?.length ? context.tools as any : undefined,
-    }),
-    timeout,
-    'AI 调用超时',
-  )
-
-  if (result.error) {
-    const err = new Error(result.error)
-    if (result.rateLimited) {
-      (err as Error & { rateLimited?: boolean }).rateLimited = true
-    }
-    throw err
-  }
-
-  if (!result.content) {
-    throw new Error('AI 返回空响应')
-  }
-
-  return result.content
+export async function executeTask(exec: TaskExecution): Promise<ExecutionResult> {
+  const mode = exec.mode || 'agent'
+  return mode === 'reminder'
+    ? executeReminderTask(exec)
+    : executeAgentTask(exec)
 }
 
-/**
- * 为 Promise 添加超时控制
- */
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(() => reject(new Error(message)), timeoutMs)
+async function executeReminderTask(exec: TaskExecution): Promise<ExecutionResult> {
+  const startedAt = Date.now()
+  const attempts = Math.max(1, (exec.attempts || 0) + 1)
+  logger.logSystem('CronEngine.Executor: start', {
+    executionId: exec.id,
+    taskId: exec.taskId,
+    taskName: exec.taskName,
+    mode: 'reminder',
   })
-  return Promise.race([promise, timeoutPromise])
+
+  try {
+    const silent = exec.silent === true
+    const content = silent
+      ? `✅ 定时任务「${exec.taskName}」已执行完成`
+      : exec.prompt
+    if (!content.trim()) throw new Error('提醒内容为空')
+
+    await sendToRoute(exec, content, exec.outputFormat)
+    const duration = Date.now() - startedAt
+    logger.logSystem('CronEngine.Executor: success', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      mode: 'reminder',
+      attempts,
+      duration,
+      silent,
+    })
+    return {
+      status: 'success',
+      result: exec.prompt,
+      duration,
+      attempts,
+      silent,
+      mode: 'reminder',
+    }
+  } catch (error) {
+    return buildFailedResult(exec, error, startedAt, attempts, 'reminder')
+  }
 }
 
-// ============ 消息发送 ============
+async function executeAgentTask(exec: TaskExecution): Promise<ExecutionResult> {
+  const startedAt = Date.now()
+  const attempts = Math.max(1, (exec.attempts || 0) + 1)
+  logger.logSystem('CronEngine.Executor: start', {
+    executionId: exec.id,
+    taskId: exec.taskId,
+    taskName: exec.taskName,
+    mode: 'agent',
+  })
 
-/**
- * 发送结果给用户（带独立重试）
- */
-async function sendResultWithRetry(
+  let timedOut = false
+  const controller = new AbortController()
+  const timeoutMs = DEFAULT_TIMEOUT
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    const config = configManager.getConfig()
+    if (!config.ai?.enabled) {
+      throw Object.assign(new Error('AI 未启用，请在配置中启用 AI'), { nonRetryable: true })
+    }
+
+    const context = buildAIContext(exec)
+    const userAiConfig = getUserAIConfig(exec.userId)
+    const baseUrl = userAiConfig?.base_url || config.ai.baseUrl
+    const apiKey = userAiConfig?.api_key || config.ai.apiKey
+    const model = userAiConfig?.model || config.ai.model
+    if (!baseUrl || !apiKey || !model) {
+      throw Object.assign(new Error('AI 配置不完整，请检查 baseUrl、apiKey、model'), { nonRetryable: true })
+    }
+
+    const llmConfig = {
+      baseUrl,
+      apiKey,
+      model,
+      maxTokens: userAiConfig?.max_tokens || config.ai.maxTokens || 2048,
+      temperature: userAiConfig?.temperature ?? config.ai.temperature ?? 0.7,
+    }
+    const allowedNames = new Set(context.tools.map((t) => t.function.name))
+    const abortPromise = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new Error('__EXECUTION_ABORTED__')), { once: true })
+    })
+
+    const loopResult = await Promise.race([
+      runToolLoop({
+        userId: exec.userId,
+        messages: [
+          { role: 'system', content: context.systemPrompt },
+          { role: 'user', content: '请执行定时任务。' },
+        ],
+        llmConfig,
+        tools: context.tools,
+        maxRounds: MAX_TOOL_ROUNDS,
+        signal: controller.signal,
+        executeTool: async (userId, toolName, args) => {
+          if (!allowedNames.has(toolName)) {
+            return {
+              success: false,
+              status: 'error',
+              message: `工具 ${toolName} 未授权用于本定时任务（禁止递归创建定时任务）`,
+            }
+          }
+          return executeSchoolTool(userId, toolName, args)
+        },
+      }),
+      abortPromise,
+    ])
+
+    if (controller.signal.aborted || timedOut) {
+      throw new Error(`执行超时（${timeoutMs}ms）`)
+    }
+
+    const finalResponse = loopResult.response
+    if (finalResponse.error) {
+      const err = Object.assign(
+        new Error(finalResponse.aborted ? `执行超时（${timeoutMs}ms）` : finalResponse.error),
+        {
+          rateLimited: finalResponse.rateLimited === true,
+          aborted: finalResponse.aborted === true,
+        },
+      )
+      throw err
+    }
+
+    const stripped = extractTextToolCalls(finalResponse.content || '').cleanedContent
+    if (stripped.length === 0) {
+      const duration = Date.now() - startedAt
+      logger.logSystem('CronEngine.Executor: toolcall_only_response', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        taskName: exec.taskName,
+        rawLength: finalResponse.content?.length || 0,
+        toolExecCount: loopResult.toolExecCount,
+      })
+      logger.logSystem('CronEngine.Executor: success', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        taskName: exec.taskName,
+        mode: 'agent',
+        attempts,
+        duration,
+        silent: true,
+      })
+      return {
+        status: 'success',
+        result: '',
+        duration,
+        attempts,
+        silent: true,
+        mode: 'agent',
+      }
+    }
+
+    const silent = exec.silent === true || isSilentResponse(stripped)
+    const outbound = silent
+      ? `✅ 定时任务「${exec.taskName}」已执行完成`
+      : stripped
+    await sendToRoute(exec, outbound, exec.outputFormat)
+
+    const duration = Date.now() - startedAt
+    logger.logSystem('CronEngine.Executor: success', {
+      executionId: exec.id,
+      taskId: exec.taskId,
+      taskName: exec.taskName,
+      mode: 'agent',
+      attempts,
+      duration,
+      silent,
+      toolExecCount: loopResult.toolExecCount,
+    })
+    return {
+      status: 'success',
+      result: stripped,
+      duration,
+      attempts,
+      silent,
+      mode: 'agent',
+    }
+  } catch (error) {
+    if (controller.signal.aborted || timedOut) {
+      return buildFailedResult(
+        exec,
+        Object.assign(new Error(`执行超时（${timeoutMs}ms）`), { timeout: true }),
+        startedAt,
+        attempts,
+        'agent',
+      )
+    }
+    return buildFailedResult(exec, error, startedAt, attempts, 'agent')
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function buildFailedResult(
   exec: TaskExecution,
-  response: string,
-  silent: boolean,
-): Promise<void> {
-  const content = silent
-    ? `✅ 定时任务「${exec.taskName}」已执行完成`
-    : response
+  error: unknown,
+  startedAt: number,
+  attempts: number,
+  mode: 'agent' | 'reminder',
+): ExecutionResult {
+  const isTimeout = (error as { timeout?: boolean } | null)?.timeout === true
+  const isAborted = (error as { aborted?: boolean } | null)?.aborted === true
+  const message = isTimeout || isAborted
+    ? `执行超时（${DEFAULT_TIMEOUT}ms）`
+    : error instanceof Error
+      ? error.message
+      : String(error)
+  const classification = classifyExecutionError(message)
+  const nonRetryable = (error as { nonRetryable?: boolean } | null)?.nonRetryable === true
+  const rateLimited = (error as { rateLimited?: boolean } | null)?.rateLimited === true || classification.rateLimited
+  const duration = Date.now() - startedAt
 
-  return withSendRetry(
-    () => sendToUser(exec.userId, content, exec.outputFormat),
-    SEND_MAX_RETRIES,
-    'CronSend',
-    { executionId: exec.id, taskId: exec.taskId, taskName: exec.taskName, userId: exec.userId, format: exec.outputFormat },
-  )
+  logger.logSystem('CronEngine.Executor: failed', {
+    executionId: exec.id,
+    taskId: exec.taskId,
+    taskName: exec.taskName,
+    mode,
+    attempts,
+    duration,
+    error: message,
+    retryable: !nonRetryable && (isTimeout || classification.retryable),
+    rateLimited: rateLimited || undefined,
+    channelUnavailable: classification.channelUnavailable || undefined,
+  })
+
+  return {
+    status: isTimeout || isAborted ? 'timeout' : 'failed',
+    error: message,
+    duration,
+    attempts,
+    rateLimited: rateLimited || undefined,
+    retryable: !nonRetryable && (isTimeout || classification.retryable),
+    channelUnavailable: classification.channelUnavailable || undefined,
+    mode,
+  }
 }
 
-/**
- * 发送消息给用户
- *
- * 通过当前生效通道发送私聊消息。
- * 支持纯文本和语音两种输出格式。
- */
-async function sendToUser(
-  userId: string,
+async function sendToRoute(
+  exec: TaskExecution,
   content: string,
   outputFormat: 'text' | 'voice' = 'text',
 ): Promise<void> {
-  const channel = resolveEffectiveChannel(configManager.getConfig())
-  const target = { scene: 'private' as const, userId }
+  const route = resolveRouteForExecution(exec)
 
-  // 语音输出：先 TTS 转语音
   if (outputFormat === 'voice') {
-    const ttsResult = await textToSpeech(content)
-    if (ttsResult.success && ttsResult.audioPath) {
-      try {
-        const result = await sendVoice(channel, target, ttsResult.audioPath)
-        if (!result.ok) {
-          throw new Error(`发送语音消息失败: ${result.message}`)
+    try {
+      const ttsResult = await textToSpeech(content)
+      if (ttsResult?.success && ttsResult.audioPath) {
+        try {
+          const result = await sendVoice(route.channel, route.target, ttsResult.audioPath)
+          if (!result.ok) throw new Error(`发送语音消息失败: ${result.message}`)
+          return
+        } finally {
+          try { unlinkSync(ttsResult.audioPath) } catch { /* ignore */ }
         }
-        return
-      } catch (err) {
-        logger.logSystem('CronEngine.Executor: voice_fallback', {
-          userId,
-          channel,
-          error: err instanceof Error ? err.message : String(err),
-        })
-        // TTS 或发送失败时回退到文本
-      } finally {
-        try { unlinkSync(ttsResult.audioPath) } catch { /* ignore */ }
       }
+      logger.logSystem('CronEngine.Executor: voice_fallback', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        channel: route.channel,
+        error: 'TTS 未成功，回退文本发送',
+      })
+    } catch (err) {
+      logger.logSystem('CronEngine.Executor: voice_fallback', {
+        executionId: exec.id,
+        taskId: exec.taskId,
+        userId: exec.userId,
+        channel: route.channel,
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
-  // 默认：文本输出
-  const result = await sendText(channel, target, content)
+  const result = await sendText(route.channel, route.target, content)
   if (!result.ok) {
-    throw new Error(`发送消息失败: ${result.message}`)
+    throw new Error(`发送消息失败: ${result.message || '未知原因'}`)
   }
 }
 
-// ============ 工具函数 ============
-
-/**
- * 检查静默标记
- */
 function isSilentResponse(response: string): boolean {
   return response.includes(SILENT_MARKER)
 }

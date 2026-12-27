@@ -11,6 +11,7 @@
 
 import type { Task, ScheduleConfig } from './types'
 import { normalizeScheduleAtSeconds } from './units'
+import { DEFAULT_TIMEZONE } from '../types'
 
 /** cron_tasks 表行结构（SELECT * 的 snake_case 形状） */
 export interface CronTaskDbRow {
@@ -35,6 +36,12 @@ export interface CronTaskDbRow {
   last_run_error?: string | null
   run_count?: number
   silent?: number | null
+  mode?: string | null
+  timezone?: string | null
+  channel?: string | null
+  scene?: string | null
+  target_id?: string | null
+  idempotency_key?: string | null
   created_at: number
   updated_at: number
 }
@@ -63,6 +70,14 @@ export function rowToEngineTask(row: CronTaskDbRow): Task {
       break
   }
 
+  let tools: string[] | undefined
+  if (row.tools) {
+    try {
+      const parsed = JSON.parse(row.tools)
+      if (Array.isArray(parsed)) tools = parsed.map(String)
+    } catch { /* 旧脏数据忽略，不阻塞任务读取 */ }
+  }
+
   return {
     id: row.id,
     userId: row.user_id,
@@ -71,7 +86,7 @@ export function rowToEngineTask(row: CronTaskDbRow): Task {
     schedule,
     scheduleRaw: row.schedule_raw,
     prompt: row.prompt,
-    tools: row.tools ? JSON.parse(row.tools) : undefined,
+    tools,
     outputFormat: (row.output_format as 'text' | 'voice') || 'text',
     enabled: row.enabled === 1,
     status: (row.status as 'completed' | 'expired') || undefined,
@@ -89,5 +104,10 @@ export function rowToEngineTask(row: CronTaskDbRow): Task {
     lastRunError: row.last_run_error || undefined,
     runCount: row.run_count || 0,
     silent: row.silent === 1,
+    mode: row.mode === 'reminder' ? 'reminder' : 'agent',
+    timezone: row.timezone || DEFAULT_TIMEZONE,
+    channel: row.channel === 'napcat' ? 'napcat' : 'qqbot',
+    scene: row.scene === 'group' ? 'group' : 'private',
+    targetId: row.target_id || undefined,
   }
 }

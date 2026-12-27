@@ -67,6 +67,9 @@ function createOneTimeTask(atSec: number, overrides: Partial<Parameters<typeof c
     name: '单次任务',
     schedule: `at ${new Date(atSec * 1000).toISOString()}`,
     prompt: '提醒我喝水',
+    channel: 'napcat',
+    scene: 'private',
+    targetId: '10001',
     ...overrides,
   })
   updateTask(task.id, { scheduleType: 'at', scheduleAt: atSec })
@@ -80,6 +83,9 @@ function createCronTask(expression = '* * * * *'): string {
     name: '循环任务',
     schedule: expression,
     prompt: '报时',
+    channel: 'napcat',
+    scene: 'private',
+    targetId: '10001',
   })
   updateTask(task.id, { scheduleType: 'cron', scheduleCron: expression })
   return task.id
@@ -92,6 +98,9 @@ function createIntervalTask(intervalSec: number, endTime?: number): string {
     name: '间隔任务',
     schedule: `every ${intervalSec}s`,
     prompt: '心跳',
+    channel: 'napcat',
+    scene: 'private',
+    targetId: '10001',
   })
   updateTask(task.id, { scheduleType: 'every', scheduleInterval: intervalSec, endTime })
   return task.id
@@ -239,10 +248,11 @@ describe('finalizeExecution - 成功路径', () => {
     expect(logCalls('cron.task_expired').length).toBe(0)
   })
 
-  it('TC-STATE-003: interval 任务执行成功 → next_run_at = scheduledAt + interval、run_count+1', async () => {
+  it('TC-STATE-003: interval 任务迟到执行成功 → 从 max(scheduledAt, now) 快进到未来，不链式补跑', async () => {
     const taskId = createIntervalTask(60)
     const scheduledAt = Date.now() - 60_000
     const { exec, task } = createRunningExec(taskId, scheduledAt)
+    const before = Date.now()
 
     await finalizeExecution(task, exec, successResult())
 
@@ -250,9 +260,10 @@ describe('finalizeExecution - 成功路径', () => {
     expect(updated.status).toBeUndefined()
     expect(updated.runCount).toBe(1)
     expect(updated.lastRunStatus).toBe('success')
-    // 下一条 = 上一条计划时间（按秒对齐）+ 间隔（引擎以秒粒度计算）
-    expect(updated.nextRunAt).toBe(Math.floor(scheduledAt / 1000) * 1000 + 60_000)
+    expect(updated.nextRunAt!).toBeGreaterThan(before)
+    expect(updated.nextRunAt!).toBeLessThanOrEqual(Date.now() + 60_001)
     expect(countPending(taskId)).toBe(1)
+    expect(findPendingByTask(taskId)!.scheduledAt).toBe(updated.nextRunAt)
   })
 })
 

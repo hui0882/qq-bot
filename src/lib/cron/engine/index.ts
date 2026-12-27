@@ -39,9 +39,14 @@ export {
   casRunning,
   markSuccess,
   markFailed,
+  markRetryPending,
   markCancelled,
   markPending,
   markSkipped,
+  rowToExecution,
+  serializeExecutionForApi,
+  findActiveByTask,
+  refreshPendingExecutionSnapshots,
   createExecution,
   getExecution,
   computeNextExecutionTime,
@@ -58,3 +63,17 @@ export {
 // 恢复函数导出
 export { recover, fillBuffer } from './recovery'
 export type { RecoveryResult } from './recovery'
+
+// 租约与手动执行
+export {
+  acquireOrRenewLease,
+  releaseLease,
+  getLease,
+  isLeaseOwnedBy,
+  initCronLeasesTable,
+  DEFAULT_LEASE_NAME,
+  DEFAULT_LEASE_TTL_MS,
+} from './lease'
+export { runTaskNow } from './run-now'
+export type { ManualRunResult } from './run-now'
+export { resolveRouteForExecution, resolveRouteForTask, classifyExecutionError } from './route'

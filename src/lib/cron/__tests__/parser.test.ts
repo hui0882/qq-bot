@@ -50,14 +50,14 @@ describe('parseAtFormat', () => {
   })
 
   it('应该解析 ISO 格式', () => {
-    const result = parseAtFormat('2026-07-04T09:00:00')
+    const now = Date.parse('2026-07-03T10:00:00Z')
+    const result = parseAtFormat('2026-07-04T09:00:00', { now, timezone: 'Asia/Shanghai' })
     expect(result.type).toBe('at')
-    expect(result.at).toBeDefined()
-    expect(result.at!).toBeGreaterThan(0)
+    expect(result.at).toBe(Date.parse('2026-07-04T09:00:00+08:00') / 1000)
   })
 
   it('应该抛出错误对于无效格式', () => {
-    expect(() => parseAtFormat('')).toThrow('at 格式需要指定时间')
+    expect(() => parseAtFormat('')).toThrow('once 格式需要指定时间')
     expect(() => parseAtFormat('25:00')).toThrow('无效的时间')
     expect(() => parseAtFormat('12:60')).toThrow('无效的时间')
   })
@@ -402,12 +402,13 @@ describe('applyTimeShift', () => {
 // ---------------------------------------------------------------------------
 
 describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
-  it('TC-PARSER-001: "at 2026-09-06T08:00" 解析为 at 且时间戳正确', () => {
-    const result = parseSchedule('at 2026-09-06T08:00')
+  it('TC-PARSER-001: "at 2026-09-06T08:00" 按 Asia/Shanghai 解析为 at 且时间戳正确', () => {
+    const now = Date.parse('2026-09-05T00:00:00Z')
+    const result = parseSchedule('at 2026-09-06T08:00', { now, timezone: 'Asia/Shanghai' })
 
     expect(result.type).toBe('at')
-    // 与本地时区解析的完整日期时间精确一致（解析器内部即 new Date('2026-09-06T08:00:00')）
-    expect(result.at).toBe(Math.floor(new Date('2026-09-06T08:00:00').getTime() / 1000))
+    expect(result.timezone).toBe('Asia/Shanghai')
+    expect(result.at).toBe(Date.parse('2026-09-06T08:00:00+08:00') / 1000)
   })
 
   it('TC-PARSER-002: "at 08:00"（未来）解析为 at，落在今日该时刻', () => {
@@ -503,6 +504,6 @@ describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
     // 非法字段值（月份 13）被 node-cron 拒绝 → 明确报错
     expect(() => parseSchedule('0 9 * 13 *')).toThrow('无法识别的调度规则')
     // 错误信息包含支持的格式提示
-    expect(() => parseSchedule('0 9 * * * *')).toThrow(/at <时间> \| every <间隔> \| <cron表达式>/)
+    expect(() => parseSchedule('0 9 * * * *')).toThrow(/at <时间>.*every <N\(m\|h\|d\)>.*5 位 cron/)
   })
 })

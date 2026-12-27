@@ -28,7 +28,7 @@ vi.mock('../../../config', () => ({
 }))
 
 vi.mock('../../../logger', () => ({
-  logger: { logSystem: mockLogSystem },
+  logger: { logSystem: mockLogSystem, logTool: vi.fn(), logAI: vi.fn() },
 }))
 
 vi.mock('../../../napcat-ws', () => ({
@@ -55,7 +55,7 @@ function makeExec(overrides: Partial<TaskExecution> = {}): TaskExecution {
     id: 'exec-1',
     taskId: 'task-1',
     userId: '10001',
-    scheduledAt: new Date('2026-09-05T08:00:00').getTime(),
+    scheduledAt: Date.parse('2026-09-05T08:00:00+08:00'),
     status: 'running',
     scheduleType: 'oneTime',
     taskName: '喝水提醒',
@@ -110,10 +110,14 @@ describe('executeTask - 文本调用块过滤', () => {
     mockLogSystem.mockReset()
   })
 
-  it('回复含调用块+正文时：发送剥离后的正文，result 落库不含调用文本', async () => {
-    mockCallLLM.mockResolvedValueOnce({
-      content: `任务执行完成：提醒已触发。\n${textToolCallBlock()}`,
-    })
+  it('回复含调用块+正文时：调用块通过 tool loop 处理且不外泄，最终发送正文', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({
+        content: `任务执行完成：提醒已触发。\n${textToolCallBlock()}`,
+      })
+      .mockResolvedValueOnce({
+        content: '任务执行完成：提醒已触发。',
+      })
 
     const result = await executeTask(makeExec())
 
@@ -126,8 +130,10 @@ describe('executeTask - 文本调用块过滤', () => {
     expect(payload.message[0].data.text).toBe('任务执行完成：提醒已触发。')
   })
 
-  it('回复为纯调用块（剥离后正文为空）时：不发送消息、打 toolcall_only_response 日志、执行成功', async () => {
-    mockCallLLM.mockResolvedValueOnce({ content: textToolCallBlock() })
+  it('回复为纯调用块（后续也无正文）时：不发送消息、打 toolcall_only_response 日志、执行成功', async () => {
+    mockCallLLM
+      .mockResolvedValueOnce({ content: textToolCallBlock() })
+      .mockResolvedValueOnce({ content: '' })
 
     const result = await executeTask(makeExec())
 
@@ -154,9 +160,13 @@ describe('executeTask - 文本调用块过滤', () => {
   })
 
   it('剥离后正文带 [SILENT] 标记时仍按静默路径发送确认文案', async () => {
-    mockCallLLM.mockResolvedValueOnce({
-      content: `例行检查无异常 [SILENT]\n${textToolCallBlock()}`,
-    })
+    mockCallLLM
+      .mockResolvedValueOnce({
+        content: `例行检查无异常 [SILENT]\n${textToolCallBlock()}`,
+      })
+      .mockResolvedValueOnce({
+        content: '例行检查无异常 [SILENT]',
+      })
 
     const result = await executeTask(makeExec())
 
@@ -183,9 +193,9 @@ describe('buildAIContext - 系统时间与任务元信息注入（P8）', () => 
     const exec = makeExec()
     const context = buildAIContext(exec)
 
-    expect(context.systemPrompt).toContain('[任务: 喝水提醒 | 类型: oneTime | 计划执行:')
+    expect(context.systemPrompt).toContain('[任务: 喝水提醒 | 类型: oneTime | 模式: agent | 计划执行:')
     // 计划执行时间与 exec.scheduledAt 一致
-    expect(context.systemPrompt).toContain(new Date(exec.scheduledAt).toLocaleString('zh-CN'))
+    expect(context.systemPrompt).toContain('2026/09/05 08:00:00')
   })
 
   it('保留任务提示词与执行规则', () => {
@@ -196,11 +206,12 @@ describe('buildAIContext - 系统时间与任务元信息注入（P8）', () => 
     expect(context.systemPrompt).toContain('全局系统提示词')
   })
 
-  it('tools JSON 快照解析为工具列表', () => {
-    const exec = makeExec({ tools: JSON.stringify(['web_search']) })
+  it('tools 快照解析为合法业务 ToolDefinition[]，并排除递归创建任务工具', () => {
+    const exec = makeExec({ tools: JSON.stringify(['query_homework', 'create_scheduled_task']) })
     const context = buildAIContext(exec)
 
-    expect(context.tools).toEqual(['web_search'])
+    expect(context.tools.map((t) => t.function.name)).toEqual(['query_homework'])
+    expect(context.tools[0]).toMatchObject({ type: 'function', function: { name: 'query_homework' } })
     expect(context.userId).toBe('10001')
   })
 })

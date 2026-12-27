@@ -74,9 +74,58 @@ export const PROMPT_TOOLS: ToolDefinition[] = [
 
 // ============ 工具执行结果 ============
 
+export type ToolResultStatus = 'success' | 'partial' | 'warning' | 'error'
+
 export interface ToolResult {
   success: boolean
   message: string
+  /** 结构化状态，供模型区分成功 / 部分失败 / 告警 / 失败 */
+  status?: ToolResultStatus
+  /** 可选结构化数据 */
+  data?: unknown
+}
+
+/**
+ * 分类定时任务工具返回文本：
+ * - ❌ / 失败前缀 / 未知工具 → error, success=false
+ * - ⚠️（含"没有可修改内容"等空更新）→ warning, success=false
+ * - 批量部分失败 → partial, success=false
+ * - 其余 → success
+ */
+export function classifyCronToolMessage(message: string): ToolResult {
+  const cleaned = typeof message === 'string' ? message : String(message)
+
+  const batchMatch = cleaned.match(/批量操作完成：成功\s*(\d+)\s*\/\s*失败\s*(\d+)/)
+  if (batchMatch) {
+    const ok = parseInt(batchMatch[1], 10)
+    const failed = parseInt(batchMatch[2], 10)
+    if (failed > 0) {
+      return {
+        success: false,
+        status: ok > 0 ? 'partial' : 'error',
+        message: cleaned,
+        data: { successCount: ok, failedCount: failed },
+      }
+    }
+    return {
+      success: true,
+      status: 'success',
+      message: cleaned,
+      data: { successCount: ok, failedCount: 0 },
+    }
+  }
+
+  if (/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败|批量创建失败|批量更新失败|批量删除失败|批量暂停失败|批量恢复失败|批量操作失败)/.test(cleaned)
+    || cleaned.startsWith('❌')
+    || cleaned.startsWith('未知的定时任务工具')) {
+    return { success: false, status: 'error', message: cleaned }
+  }
+
+  if (cleaned.startsWith('⚠️')) {
+    return { success: false, status: 'warning', message: cleaned }
+  }
+
+  return { success: true, status: 'success', message: cleaned }
 }
 
 /**
@@ -130,15 +179,7 @@ export async function executeToolCall(userId: string | number, toolName: string,
       try {
         const { executeCronToolCall } = await import('@/lib/cron/tools')
         const message = await executeCronToolCall(toolName, args as Record<string, any>, String(userId))
-        // executeCronToolCall 以字符串表达结果，失败时统一以 "X失败：" 前缀开头（含批量
-        // 工具的 "批量X失败："），或包含 "❌" 标记（如 "任务不存在"）。据此判定真实成败，
-        // 避免失败被伪装成成功。批量完成消息（"批量操作完成：成功 X / 失败 Y"，含部分失败）
-        // 不整体判失败，逐条明细已自带 ✅/❌ 标记。
-        const success =
-          !/^(创建失败|更新失败|删除失败|暂停失败|恢复失败|查询失败|批量创建失败|批量更新失败|批量删除失败|批量暂停失败|批量恢复失败|批量操作失败)/.test(message) &&
-          !message.startsWith('未知的定时任务工具') &&
-          !message.startsWith('❌')
-        return { success, message }
+        return classifyCronToolMessage(message)
       } catch (err) {
         return { success: false, message: `定时任务工具执行失败: ${(err as Error).message}` }
       }
@@ -148,7 +189,8 @@ export async function executeToolCall(userId: string | number, toolName: string,
       // 尝试 school 工具（动态导入避免循环依赖）
       try {
         const { executeSchoolTool } = await import('@/lib/school/tools')
-        return await executeSchoolTool(userId, toolName, args)
+        const result = await executeSchoolTool(userId, toolName, args)
+        return { ...result, status: result.success ? 'success' : 'error' }
       } catch {
         return { success: false, message: `未知工具: ${toolName}` }
       }

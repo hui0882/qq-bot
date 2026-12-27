@@ -17,7 +17,7 @@ export * from './types'
 export { handleCronCommand } from './commands'
 
 // AI 工具
-export { executeCronToolCall, CRON_TOOLS, CRON_SYSTEM_PROMPT } from './tools'
+export { executeCronToolCall, CRON_TOOLS, CRON_SYSTEM_PROMPT, buildScheduleFromConfig } from './tools'
 
 // 数据库存储
 export {
@@ -34,6 +34,10 @@ export {
   addTaskLog,
   getTaskLogs,
   initCronTables,
+  createTaskWithExecution,
+  rowToTask,
+  refreshPendingExecutionSnapshot,
+  cleanupDuplicateActiveExecutions,
 } from './store'
 
 // 调度解析器
@@ -44,6 +48,11 @@ export {
   calculateNextRun,
   cronToReadable,
   isValidCron,
+  validateSchedule,
+  calculateNextCron,
+  normalizeTimezone,
+  formatZonedDateTime,
+  CronValidationError,
 } from './parser'
 
 // ============ 初始化函数 ============
@@ -94,9 +103,13 @@ export {
   casRunning,
   markSuccess,
   markFailed,
+  markRetryPending,
   markCancelled,
   markPending,
   markSkipped,
+  rowToExecution,
+  findActiveByTask,
+  refreshPendingExecutionSnapshots,
   createExecution,
   getExecution,
   computeNextExecutionTime,
@@ -116,6 +129,17 @@ export type { RecoveryResult } from './engine/recovery'
 
 // 工具函数
 export { createFirstExecution, parsedToScheduleConfig } from './tools'
+
+// 手动执行与租约
+export { runTaskNow } from './engine/run-now'
+export type { ManualRunResult } from './engine/run-now'
+export {
+  acquireOrRenewLease,
+  releaseLease,
+  getLease,
+  isLeaseOwnedBy,
+  initCronLeasesTable,
+} from './engine/lease'
 
 // 存储扩展
 export { initTaskExecutionsTable } from './store'
