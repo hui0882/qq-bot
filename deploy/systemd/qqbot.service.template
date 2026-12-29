@@ -1,0 +1,27 @@
+# /etc/systemd/system/qqbot.service
+# 将 User/Group 调整为实际运行服务的低权限账号；目录和账号权限见 docs/deploy-2c2g-systemd.md。
+[Unit]
+Description=QQBot Platform (Next.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qqbot
+Group=qqbot
+
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# 可选调试开关：排查异常出站消息时取消下一行注释，设置为 1 后仅记录日志、不实际发送。
+# Environment=NAPCAT_OUTBOUND_DRY_RUN=1
+
+WorkingDirectory=/opt/qqbot/current
+ExecStart=/usr/bin/node /opt/qqbot/current/node_modules/.bin/next start -p 8090
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=1536M
+
+[Install]
+WantedBy=multi-user.target
