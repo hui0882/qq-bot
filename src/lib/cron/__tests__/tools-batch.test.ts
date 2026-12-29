@@ -52,8 +52,17 @@ initCronTables()
 /** 未来时刻的 ISO 本地串（YYYY-MM-DDTHH:mm，供 oneTime 创建用） */
 function futureISO(msAhead: number): string {
   const d = new Date(Date.now() + msAhead)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d)
+  const get = (type: Intl.DateTimeFormatPartTypes): string => parts.find((part) => part.type === type)!.value
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`
 }
 
 /** 直接向 DB 插入一个间隔任务（真实 store） */

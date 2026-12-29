@@ -9,6 +9,7 @@ import {
   parseEveryFormat,
   isValidCron,
   calculateNextRun,
+  getZonedDateParts,
   cronToReadable,
   applyTimeShift,
   parseTimeShiftSeconds,
@@ -198,10 +199,11 @@ describe('calculateNextRun', () => {
 
     const nextRun = calculateNextRun(task)
     const nextRunDate = new Date(nextRun * 1000)
+    const nextRunParts = getZonedDateParts(nextRunDate, 'Asia/Shanghai')
 
-    // 应该是今天或明天的 9:00
-    expect(nextRunDate.getHours()).toBe(9)
-    expect(nextRunDate.getMinutes()).toBe(0)
+    // 应该是 Asia/Shanghai 时区今天或明天的 9:00
+    expect(nextRunParts.hour).toBe(9)
+    expect(nextRunParts.minute).toBe(0)
   })
 })
 
@@ -413,12 +415,12 @@ describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
 
   it('TC-PARSER-002: "at 08:00"（未来）解析为 at，落在今日该时刻', () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-09-05T06:00:00'))
+    vi.setSystemTime(new Date('2026-09-05T00:00:00+08:00'))
     try {
       const result = parseSchedule('at 08:00')
 
       expect(result.type).toBe('at')
-      expect(result.at).toBe(Math.floor(new Date('2026-09-05T08:00:00').getTime() / 1000))
+      expect(result.at).toBe(Date.parse('2026-09-05T08:00:00+08:00') / 1000)
     } finally {
       vi.useRealTimers()
     }
@@ -439,12 +441,12 @@ describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
 
   it('TC-PARSER-005: "at 08:00" 当前已 09:00 → 自动调整为明天 08:00', () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-09-05T09:00:00'))
+    vi.setSystemTime(new Date('2026-09-05T09:00:00+08:00'))
     try {
       const result = parseSchedule('at 08:00')
 
       expect(result.type).toBe('at')
-      expect(result.at).toBe(Math.floor(new Date('2026-09-06T08:00:00').getTime() / 1000))
+      expect(result.at).toBe(Date.parse('2026-09-06T08:00:00+08:00') / 1000)
     } finally {
       vi.useRealTimers()
     }
@@ -459,7 +461,7 @@ describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
 
   it('TC-PARSER-007: cron dow=7 视为周日（下次触发落在周日 08:00）', () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-09-02T12:00:00'))
+    vi.setSystemTime(new Date('2026-09-02T12:00:00+08:00'))
     try {
       const task: CronTask = {
         id: 'dow7',
@@ -478,11 +480,10 @@ describe('parseSchedule - 矩阵核对（TC-PARSER）', () => {
         updatedAt: Date.now(),
       }
 
-      const nextRunDate = new Date(calculateNextRun(task) * 1000)
+      const nextRunMs = calculateNextRun(task) * 1000
 
-      expect(nextRunDate.getDay()).toBe(0) // 周日
-      expect(nextRunDate.getHours()).toBe(8)
-      expect(nextRunDate.getMinutes()).toBe(0)
+      expect(nextRunMs).toBe(Date.parse('2026-09-06T08:00:00+08:00'))
+      expect(getZonedDateParts(nextRunMs, 'Asia/Shanghai')).toMatchObject({ weekday: 0, hour: 8, minute: 0 })
     } finally {
       vi.useRealTimers()
     }
