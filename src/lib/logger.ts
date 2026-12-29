@@ -23,6 +23,21 @@ const LOAD_ON_STARTUP = 100
 /** 尾部逆序读取的固定块大小（64KB） */
 export const DEFAULT_LOG_READ_CHUNK_SIZE = 64 * 1024
 
+export interface DryRunOutboundLogParams {
+  channel: 'qqbot' | 'napcat'
+  scene: 'private' | 'group'
+  userId?: string | number
+  groupId?: string | number
+  targetId?: string
+  contentType: 'text' | 'voice'
+  text?: string
+  transcript?: string
+  audioPath?: string
+  replyToMessageId?: string
+  simulated?: boolean
+  dryRun?: boolean
+}
+
 export interface ReadRecentJsonlOptions {
   limit?: number
   chunkSize?: number
@@ -335,6 +350,25 @@ class Logger {
       listener(full)
     }
     return full
+  }
+
+  /**
+   * 记录被 dry-run 拦截的出站消息（结构化、可落盘、可经 SSE 实时展示）。
+   * 与 logOutgoingMessage 不同：不把 user_id/openid 强转 Number，不伪造真实发送事件。
+   */
+  logDryRunOutbound(params: DryRunOutboundLogParams): LogEntry {
+    return this.add({
+      type: 'system',
+      direction: 'outgoing',
+      action: 'dry_run',
+      data: {
+        message: 'Outbound dry-run (simulated)',
+        event: 'outbound.dry_run',
+        ...params,
+        simulated: true,
+        dryRun: true,
+      },
+    })
   }
 
   logSystem(message: string, data?: unknown): LogEntry {

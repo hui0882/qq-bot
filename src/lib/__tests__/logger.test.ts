@@ -37,6 +37,19 @@ interface LoggerInstance {
     duration?: number
   }) => LogEntry
   logSystem: (message: string, data?: unknown) => LogEntry
+  logDryRunOutbound: (params: {
+    channel: 'qqbot' | 'napcat'
+    scene: 'private' | 'group'
+    userId?: string | number
+    groupId?: string | number
+    targetId?: string
+    contentType: 'text' | 'voice'
+    text?: string
+    transcript?: string
+    audioPath?: string
+    replyToMessageId?: string
+  }) => LogEntry
+  onLog: (listener: (entry: LogEntry) => void) => () => void
   logAI: (params: unknown) => LogEntry
   logEvent: (event: unknown) => LogEntry
   logRequest: (action: string, params: unknown, echo: string) => LogEntry
@@ -218,5 +231,41 @@ describe('Logger.getLogs type 过滤', () => {
     // 倒序后取 offset=1 起 2 条：最新是 tool_4，取 tool_3、tool_2
     const data = page.map((l) => (l.data as { tool: string }).tool)
     expect(data).toEqual(['tool_3', 'tool_2'])
+  })
+})
+
+describe('Logger.logDryRunOutbound', () => {
+  it('写入 system 结构化模拟日志并触发实时日志监听器', async () => {
+    const logger = await createFreshLogger()
+    const listener = vi.fn()
+    const off = logger.onLog(listener)
+
+    const entry = logger.logDryRunOutbound({
+      channel: 'qqbot',
+      scene: 'private',
+      userId: 'openid-dummy-1',
+      targetId: 'openid-dummy-1',
+      contentType: 'text',
+      text: '完整消息内容',
+      replyToMessageId: 'msg-dummy-1',
+    })
+
+    expect(entry.type).toBe('system')
+    expect(entry.direction).toBe('outgoing')
+    expect(entry.action).toBe('dry_run')
+    expect(entry.data).toMatchObject({
+      event: 'outbound.dry_run',
+      channel: 'qqbot',
+      scene: 'private',
+      userId: 'openid-dummy-1',
+      targetId: 'openid-dummy-1',
+      contentType: 'text',
+      text: '完整消息内容',
+      replyToMessageId: 'msg-dummy-1',
+      simulated: true,
+      dryRun: true,
+    })
+    expect(listener).toHaveBeenCalledWith(entry)
+    off()
   })
 })

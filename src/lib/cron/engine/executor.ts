@@ -385,7 +385,7 @@ async function sendToRoute(
       const ttsResult = await textToSpeech(content)
       if (ttsResult?.success && ttsResult.audioPath) {
         try {
-          const result = await sendVoice(route.channel, route.target, ttsResult.audioPath)
+          const result = await sendVoice(route.channel, route.target, ttsResult.audioPath, { transcript: content })
           if (!result.ok) throw new Error(`发送语音消息失败: ${result.message}`)
           return
         } finally {
