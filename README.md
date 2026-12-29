@@ -170,47 +170,15 @@ napcatQQ/
 - **风格**：温柔、活泼、高冷、甜美等
 - **模式**：关闭（文本回显）/ 始终语音 / 自动（AI 判断，暂不可用）
 
-## 部署（已暂停）
+## 部署
 
-### GitHub Actions 自动部署（已停用）
+项目使用独立的 GitHub Actions CI 与无 Docker 的 2C2G + systemd 自动部署流程：
 
-Deploy workflow 已从 `.github/workflows/deploy.yml` 移至 `.github/disabled-workflows/deploy.yml.disabled` 保存，不会被 GitHub Actions 识别运行。在此变更应用到 `main` 后，推送到 `main` 和原 Deploy 的手动触发入口均不再部署；仅更新其他分支不会停用仍存在于 `main` 的 workflow。
+- `.github/workflows/ci.yml`：在 `push` / `pull_request` / `workflow_dispatch` 上执行依赖安装、脚本语法检查、TypeScript 检查、全量测试和构建。
+- `.github/workflows/deploy.yml`：在 GitHub Runner 上验证、构建并打包发布产物，再通过 SSH 上传；服务器只安装生产依赖，原子切换 `current`，执行健康检查并在失败时自动回滚。
+- 持久化数据统一保存在 `/opt/qqbot/shared/data`，发布归档严格排除 `data/`、`.env*`、`.git/`、`node_modules/` 和 `docs/`。
 
-本次仅停用仓库自定义部署 workflow，不代表 GitHub Actions 全局开关或其他 GitHub 自动化已关闭。
-
-以下为恢复后的技术说明，当前不生效：
-
-1. SSH 登录服务器
-2. 拉取最新代码
-3. 安装依赖
-4. 运行单元测试并构建项目
-5. PM2 启动或重启服务
-
-恢复前须明确确认恢复维护，核对部署目标、配置和 GitHub Secrets，再将 `.github/disabled-workflows/deploy.yml.disabled` 移回 `.github/workflows/deploy.yml` 重新启用。恢复后，推送到 `main`（包括恢复 workflow 的提交）或手动触发可能立即部署，请先完成安全检查。
-
-恢复时需要核对的 GitHub Secrets：
-
-| Secret | 说明 |
-|---|---|
-| `DEPLOY_HOST` | 服务器 IP |
-| `DEPLOY_USER` | SSH 用户名 |
-| `DEPLOY_KEY` | SSH 私钥 |
-| `DEPLOY_PORT` | SSH 端口 |
-| `DEPLOY_PATH` | 项目路径 |
-| `CONFIG_JSON` | 配置文件内容 |
-
-### 手动部署（仅保留技术参考）
-
-当前维护暂停，不执行部署。以下命令保留供未来确认恢复维护、检查配置后参考，不受 workflow 停用机制控制。
-
-```bash
-# 服务器上
-git clone <repo-url> ~/qq_bot
-cd qq_bot
-bun install
-bun run build
-pm2 start bun --name napcat-platform -- run start
-```
+完整上线步骤、GitHub `DEPLOY_*` Secrets 配置、systemd 安装和手动回滚操作见 [2C2G + systemd 部署手册](docs/deploy-2c2g-systemd.md)。
 
 ## 文档
 
@@ -219,6 +187,7 @@ pm2 start bun --name napcat-platform -- run start
 - [功能指南](docs/features.md)
 - [API 参考](docs/api-reference.md)
 - [开发指南](docs/development.md)
+- [2C2G 服务器部署（systemd）](docs/deploy-2c2g-systemd.md)
 
 ## 技术栈
 

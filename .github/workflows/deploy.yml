@@ -1,0 +1,205 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.3.14"
+
+jobs:
+  verify-and-build:
+    name: Verify and build release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check shell script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/send-test-message.sh
+          bash -n scripts/deploy-release.sh
+
+      - name: Type check
+        run: bunx tsc --noEmit
+
+      - name: Run tests
+        run: bun run test
+
+      - name: Build production bundle
+        run: bun run build
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf "${stage_dir}"' EXIT
+
+          mkdir -p "${stage_dir}/public"
+          cp -a .next "${stage_dir}/.next"
+          cp -a src scripts deploy package.json bun.lock next.config.ts tsconfig.json "${stage_dir}/"
+          if [[ -d public ]]; then
+            cp -a public/. "${stage_dir}/public/"
+          fi
+
+          # 白名单打包，严格排除 data、.env*、.git、node_modules、docs 等非运行内容。
+          tar -C "${stage_dir}" -czf qqbot-release.tar.gz .
+
+          if tar -tzf qqbot-release.tar.gz | sed 's#^\./##' | grep -Eq '^(data|docs|node_modules|\.git|\.env)(/|$)'; then
+            echo "Refusing to package forbidden path" >&2
+            exit 1
+          fi
+
+          tar -tzf qqbot-release.tar.gz | sed -n '1,40p'
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqbot-release
+          path: qqbot-release.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    name: Deploy to server
+    needs: verify-and-build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/qqbot' }}
+      DEPLOY_SERVICE_NAME: ${{ secrets.DEPLOY_SERVICE_NAME || 'qqbot' }}
+
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: qqbot-release
+          path: release-artifact
+
+      - name: Configure SSH
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+
+          [[ -n "${DEPLOY_HOST}" ]] || { echo "Missing secret: DEPLOY_HOST" >&2; exit 1; }
+          [[ -n "${DEPLOY_USER}" ]] || { echo "Missing secret: DEPLOY_USER" >&2; exit 1; }
+          [[ -n "${DEPLOY_SSH_KEY}" ]] || { echo "Missing secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+
+          [[ "${DEPLOY_HOST}" != -* && ! "${DEPLOY_HOST}" =~ [[:space:]] ]] || { echo "Invalid DEPLOY_HOST" >&2; exit 1; }
+          [[ "${DEPLOY_USER}" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid DEPLOY_USER" >&2; exit 1; }
+          [[ "${DEPLOY_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#${DEPLOY_PORT} <= 65535 )) || { echo "Invalid DEPLOY_PORT" >&2; exit 1; }
+          [[ "${DEPLOY_PATH}" == /* && "${DEPLOY_PATH}" != "/" && "${DEPLOY_PATH}" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "Invalid DEPLOY_PATH" >&2; exit 1; }
+          [[ "${DEPLOY_SERVICE_NAME}" =~ ^[A-Za-z0-9_.@-]+$ ]] || { echo "Invalid DEPLOY_SERVICE_NAME" >&2; exit 1; }
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${DEPLOY_SSH_KEY}" | tr -d '\r' > "${HOME}/.ssh/qqbot_deploy"
+          chmod 600 "${HOME}/.ssh/qqbot_deploy"
+
+          ssh-keyscan -T 10 -p "${DEPLOY_PORT}" "${DEPLOY_HOST}" > "${HOME}/.ssh/qqbot_known_hosts" 2>/dev/null
+          [[ -s "${HOME}/.ssh/qqbot_known_hosts" ]] || { echo "Failed to collect SSH host key" >&2; exit 1; }
+          chmod 600 "${HOME}/.ssh/qqbot_known_hosts"
+
+          echo "SSH client configured"
+
+      - name: Upload release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          release_id="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
+          echo "RELEASE_ID=${release_id}" >> "${GITHUB_ENV}"
+          remote_release="${DEPLOY_PATH}/releases/${release_id}"
+
+          ssh -i "${HOME}/.ssh/qqbot_deploy" -p "${DEPLOY_PORT}" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p -- '${remote_release}'"
+
+          scp -i "${HOME}/.ssh/qqbot_deploy" -P "${DEPLOY_PORT}" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
+            release-artifact/qqbot-release.tar.gz \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_release}/qqbot-release.tar.gz"
+
+          echo "Release ${release_id} archive uploaded"
+
+      - name: Install dependencies and activate release
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_release="${DEPLOY_PATH}/releases/${RELEASE_ID}"
+
+          ssh -i "${HOME}/.ssh/qqbot_deploy" -p "${DEPLOY_PORT}" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
+            -o ServerAliveInterval=30 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "bash -s -- '${remote_release}' '${DEPLOY_PATH}' '${DEPLOY_SERVICE_NAME}'" <<'REMOTE'
+          set -euo pipefail
+
+          release_dir="${1:?missing release_dir}"
+          deploy_root="${2:?missing deploy_root}"
+          service_name="${3:?missing service_name}"
+
+          export PATH="${HOME}/.bun/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+
+          node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+          if [[ "${node_major}" != "22" ]]; then
+            echo "Server Node.js 22 is required (found: ${node_major:-not installed})" >&2
+            exit 1
+          fi
+
+          if ! command -v bun >/dev/null 2>&1; then
+            echo "Bun is not available on PATH for non-interactive SSH" >&2
+            exit 1
+          fi
+
+          archive_path="${release_dir}/qqbot-release.tar.gz"
+          tar -xzf "${archive_path}" -C "${release_dir}"
+          rm -f "${archive_path}"
+
+          cd "${release_dir}"
+          bun install --production --frozen-lockfile
+          chmod +x scripts/deploy-release.sh
+          bash scripts/deploy-release.sh \
+            --deploy-root "${deploy_root}" \
+            --release-dir "${release_dir}" \
+            --service-name "${service_name}" \
+            --health-url "http://127.0.0.1:8090/login" \
+            --keep-releases 5 \
+            --health-timeout 30
+          REMOTE
