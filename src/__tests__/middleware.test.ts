@@ -32,4 +32,12 @@ describe('auth middleware', () => {
 
     expect(response.headers.get('x-middleware-next')).toBe('1')
   })
+
+  it('/api/test/inject 无 Cookie 也放行，不被 307 重定向（由路由自身校验 Bearer）', () => {
+    const request = new NextRequest('http://localhost:8090/api/test/inject')
+    const response = middleware(request)
+
+    expect(response.status).not.toBe(307)
+    expect(response.headers.get('x-middleware-next')).toBe('1')
+  })
 })

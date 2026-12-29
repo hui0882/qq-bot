@@ -61,6 +61,7 @@ vi.mock('@/lib/message-splitter', () => ({
 }))
 
 import { handleVoiceReply } from '../voice-reply'
+import { createOutboundContext, runInOutboundContext } from '../channel/outbound-context'
 
 interface TestConfigOptions {
   aiEnabled?: boolean
@@ -196,7 +197,7 @@ describe('voice-reply 语音分支与降级', () => {
       'qqbot',
       { scene: 'private', userId: 'u-voice-ok' },
       '/tmp/fake-voice-ok.wav',
-      { replyToMessageId: 'm-voice-ok' },
+      { replyToMessageId: 'm-voice-ok', transcript: '语音内容' },
     )
     expect(mocks.sendText).not.toHaveBeenCalled()
     expect(mocks.unlinkSync).toHaveBeenCalledWith('/tmp/fake-voice-ok.wav')
@@ -217,7 +218,7 @@ describe('voice-reply 语音分支与降级', () => {
       'qqbot',
       { scene: 'private', userId: 'u-voice-fail' },
       '/tmp/fake-voice-fail.wav',
-      { replyToMessageId: 'm-voice-fail' },
+      { replyToMessageId: 'm-voice-fail', transcript: '降级文本' },
     )
     expect(mocks.sendText).toHaveBeenCalledWith(
       'qqbot',
@@ -328,7 +329,7 @@ describe('voice-reply QQ 官方 AI 回复分支', () => {
       'qqbot',
       { scene: 'private', userId: 'u-ai-voice' },
       '/tmp/fake-ai-voice.wav',
-      { replyToMessageId: 'm-ai-voice' },
+      { replyToMessageId: 'm-ai-voice', transcript: 'AI 语音回复' },
     )
     expect(mocks.sendText).not.toHaveBeenCalled()
     expect(mocks.unlinkSync).toHaveBeenCalledWith('/tmp/fake-ai-voice.wav')
@@ -377,6 +378,33 @@ describe('voice-reply 命令与边界处理', () => {
       { scene: 'private', userId: 'u-debounce' },
       '第一条',
       { replyToMessageId: 'm-debounce-1' },
+    )
+  })
+})
+
+describe('voice-reply 测试注入冷却绕过', () => {
+  it('请求级 bypassCooldown=true 时同一用户连续消息均会回复', async () => {
+    const context = createOutboundContext({ bypassCooldown: true })
+
+    await runInOutboundContext(context, async () => {
+      await handleVoiceReply(qqbotEvent('u-bypass-cooldown', 'm-bypass-1', '第一条'))
+      await handleVoiceReply(qqbotEvent('u-bypass-cooldown', 'm-bypass-2', '第二条'))
+    })
+
+    expect(mocks.sendText).toHaveBeenCalledTimes(2)
+    expect(mocks.sendText).toHaveBeenNthCalledWith(
+      1,
+      'qqbot',
+      { scene: 'private', userId: 'u-bypass-cooldown' },
+      '第一条',
+      { replyToMessageId: 'm-bypass-1' },
+    )
+    expect(mocks.sendText).toHaveBeenNthCalledWith(
+      2,
+      'qqbot',
+      { scene: 'private', userId: 'u-bypass-cooldown' },
+      '第二条',
+      { replyToMessageId: 'm-bypass-2' },
     )
   })
 })

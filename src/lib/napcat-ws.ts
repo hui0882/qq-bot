@@ -7,6 +7,11 @@ import { logger } from './logger'
 import { handleVoiceReply } from './voice-reply'
 import { handleFriendRequestEvent, handleFriendAddNotice } from './friend-request'
 import { resolveEffectiveChannel } from './channel/policy'
+import {
+  isOutboundDryRunActive,
+  recordOutboundDelivery,
+  summarizeNapcatSendMsgParams,
+} from './channel/outbound-context'
 
 type ResponseCallback = (response: OB11ActionResponse) => void
 type EventCallback = (event: Record<string, unknown>) => void
@@ -197,6 +202,25 @@ class NapCatWSClient {
   }
 
   async sendAction(action: string, params: Record<string, unknown> = {}): Promise<OB11ActionResponse> {
+    // 防御性兜底：即便调用方绕过 sender/API 拦截，dry-run 下也绝不真正发出 send_msg
+    if (action === 'send_msg' && isOutboundDryRunActive()) {
+      const summary = summarizeNapcatSendMsgParams(params)
+      logger.logDryRunOutbound({ channel: 'napcat', ...summary, simulated: true, dryRun: true })
+      recordOutboundDelivery({
+        channel: 'napcat',
+        ...summary,
+        dryRun: true,
+        ok: true,
+        timestamp: Date.now(),
+      })
+      return {
+        status: 'ok',
+        retcode: 0,
+        data: { dryRun: true, simulated: true },
+        message: 'dry-run simulated',
+      }
+    }
+
     if (this.status !== 'connected' || !this.ws) {
       return { status: 'failed', retcode: -1, data: null, message: 'WebSocket not connected' }
     }

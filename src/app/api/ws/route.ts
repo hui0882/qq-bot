@@ -3,6 +3,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import { napcatWS } from '@/lib/napcat-ws'
 import { logger } from '@/lib/logger'
 import { validateAuth } from '@/lib/auth'
+import {
+  isOutboundDryRunActive,
+  recordOutboundDelivery,
+  summarizeNapcatSendMsgParams,
+} from '@/lib/channel/outbound-context'
 
 export async function POST(request: NextRequest) {
   if (!(await validateAuth())) {
@@ -15,6 +20,25 @@ export async function POST(request: NextRequest) {
 
     if (!action) {
       return NextResponse.json({ success: false, message: 'action is required' }, { status: 400 })
+    }
+
+    // dry-run 时拦截所有 send_msg，只写结构化模拟日志并返回模拟成功
+    if (action === 'send_msg' && isOutboundDryRunActive()) {
+      const summary = summarizeNapcatSendMsgParams(params || {})
+      logger.logDryRunOutbound({ channel: 'napcat', ...summary, simulated: true, dryRun: true })
+      recordOutboundDelivery({
+        channel: 'napcat',
+        ...summary,
+        dryRun: true,
+        ok: true,
+        timestamp: Date.now(),
+      })
+      return NextResponse.json({
+        status: 'ok',
+        retcode: 0,
+        data: { dryRun: true, simulated: true },
+        message: 'dry-run simulated',
+      })
     }
 
     // Log outgoing message for send_msg action

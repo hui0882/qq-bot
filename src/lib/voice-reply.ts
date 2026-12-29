@@ -11,6 +11,7 @@ import { callLLM } from './ai/llm-client'
 import { unlinkSync } from 'fs'
 import { splitMessage, calculateDelay, sleep } from './message-splitter'
 import { sendText, sendVoice } from './channel/sender'
+import { getOutboundContext } from './channel/outbound-context'
 import type { ChannelName } from './channel/types'
 import type { AIConfig } from '@/types/napcat'
 
@@ -100,7 +101,7 @@ async function sendVoiceReply(target: ReplyTarget, text: string): Promise<void> 
       target.channel,
       { scene: 'private', userId: target.userId },
       ttsResult.audioPath,
-      { replyToMessageId: target.replyToMessageId },
+      { replyToMessageId: target.replyToMessageId, transcript: text },
     )
 
     if (result.ok) {
@@ -215,19 +216,19 @@ async function getSecondStageResponse(
   }
 }
 
-export async function handleVoiceReply(event: Record<string, unknown>): Promise<void> {
+async function processIncomingMessage(event: Record<string, unknown>): Promise<boolean> {
   const postType = event.post_type as string
-  if (postType !== 'message') return
+  if (postType !== 'message') return false
 
   // 忽略发出的消息，只处理收到的消息
   const selfId = event.self_id
   const rawUserId = event.user_id
-  if (rawUserId === undefined || rawUserId === null || rawUserId === 0 || rawUserId === '0') return
+  if (rawUserId === undefined || rawUserId === null || rawUserId === 0 || rawUserId === '0') return false
   const userId = String(rawUserId)
-  if (selfId && userId === String(selfId)) return
+  if (selfId && userId === String(selfId)) return false
 
   const messageType = event.message_type as string
-  if (messageType !== 'private') return
+  if (messageType !== 'private') return false
 
   const channel: ChannelName = event.__channel === 'qqbot' ? 'qqbot' : 'napcat'
   const replyToMessageId = channel === 'qqbot' && event.message_id !== undefined
@@ -237,18 +238,19 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
 
   // 提取文本内容
   const textContent = extractText(event)
-  if (!textContent) return
+  if (!textContent) return false
 
   // 命令处理 — 命令及其回复不写入 AI 上下文
   if (textContent.trim().startsWith('/')) {
-    await dispatchCommand(event)
-    return
+    return dispatchCommand(event)
   }
 
-  // Debounce
-  const now = Date.now()
-  if (now - (lastReplyTime.get(userId) || 0) < REPLY_COOLDOWN) return
-  lastReplyTime.set(userId, now)
+  // Debounce（测试注入上下文可显式绕过；普通线上消息无上下文，防抖不受影响）
+  if (getOutboundContext()?.bypassCooldown !== true) {
+    const now = Date.now()
+    if (now - (lastReplyTime.get(userId) || 0) < REPLY_COOLDOWN) return false
+    lastReplyTime.set(userId, now)
+  }
 
   // 检查 AI 是否启用
   const config = configManager.getConfig()
@@ -260,7 +262,7 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
     } else if (mode === 'always') {
       await sendVoiceReply(target, textContent)
     }
-    return
+    return true
   }
 
   // AI 管道处理
@@ -301,7 +303,7 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
     })
     // 友好文案（spec 5.5）：原始错误已在上方日志留存，不透出给用户
     await sendTextReply(target, friendlyAIErrorMessage(response))
-    return
+    return true
   }
 
   // 记录 AI 响应日志
@@ -368,4 +370,20 @@ export async function handleVoiceReply(event: Record<string, unknown>): Promise<
       await sendTextReplySplit(target, response.content)
     }
   }
+
+  return true
+}
+
+/**
+ * 兼容既有调用方：消息处理入口（不改变返回值）。
+ */
+export async function handleVoiceReply(event: Record<string, unknown>): Promise<void> {
+  await processIncomingMessage(event)
+}
+
+/**
+ * 统一消息处理入口，供 /api/test/inject 等需要知道是否被处理的调用方使用。
+ */
+export async function handleIncomingMessage(event: Record<string, unknown>): Promise<boolean> {
+  return processIncomingMessage(event)
 }

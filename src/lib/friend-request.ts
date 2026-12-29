@@ -119,22 +119,28 @@ export async function handleFriendAddNotice(event: Record<string, unknown>): Pro
 
   logger.logSystem('WelcomeMessage: sending', { userId, message: welcomeMessage.slice(0, 50) })
 
-  // 发送欢迎消息
-  const result = await napcatWS.sendAction('send_msg', {
-    message_type: 'private',
-    user_id: String(userId),
-    message: [{ type: 'text', data: { text: welcomeMessage } }],
-  })
+  // 统一走 sender，确保 dry-run 与投递追踪生效（动态导入避免 napcat-ws 循环依赖）
+  const { sendText } = await import('./channel/sender')
+  const result = await sendText(
+    'napcat',
+    { scene: 'private', userId },
+    welcomeMessage,
+  )
 
-  if (result.status === 'ok') {
-    logger.logSystem('WelcomeMessage: sent', { userId })
+  if (result.ok) {
+    logger.logSystem('WelcomeMessage: sent', {
+      userId,
+      ...(result.dryRun ? { dryRun: true, simulated: true } : {}),
+    })
 
-    // 记录到 Memory（作为系统事件）
-    try {
-      memoryManager.saveConversation(String(userId), '[好友添加]', welcomeMessage)
-      logger.logSystem('WelcomeMessage: saved to memory', { userId })
-    } catch (err) {
-      logger.logSystem('WelcomeMessage: save memory failed', { error: (err as Error).message })
+    // 记录到 Memory（作为系统事件）；dry-run 不产生真实会话副作用
+    if (!result.dryRun) {
+      try {
+        memoryManager.saveConversation(String(userId), '[好友添加]', welcomeMessage)
+        logger.logSystem('WelcomeMessage: saved to memory', { userId })
+      } catch (err) {
+        logger.logSystem('WelcomeMessage: save memory failed', { error: (err as Error).message })
+      }
     }
   } else {
     logger.logSystem('WelcomeMessage: send failed', { error: result.message })
