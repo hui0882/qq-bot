@@ -204,6 +204,7 @@ jobs:
             --deploy-root "${deploy_root}" \
             --release-dir "${release_dir}" \
             --service-name "${service_name}" \
+            --systemd-scope user \
             --health-url "http://127.0.0.1:8090/login" \
             --keep-releases 5 \
             --health-timeout 30

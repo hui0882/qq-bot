@@ -9,14 +9,16 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'fs'
 import { createServer, type Server } from 'http'
-import { tmpdir } from 'os'
+import { tmpdir, userInfo } from 'os'
 import { join, resolve } from 'path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 const scriptPath = resolve(process.cwd(), 'scripts/deploy-release.sh')
+const serviceTemplatePath = resolve(process.cwd(), 'deploy/systemd/qqbot.service.template')
 
 interface Fixture {
   root: string
@@ -26,9 +28,13 @@ interface Fixture {
   configPath: string
   memoryPath: string
   dbPath: string
+  homeDir: string
+  binDir: string
   currentLink: string
   restartScript: string
   restartLog: string
+  systemctlLog: string
+  sudoLog: string
   createRelease: (name: string) => string
 }
 
@@ -43,6 +49,14 @@ interface RunOptions {
   releaseDir: string
   keepReleases?: number
   healthTimeout?: number
+  useRestartCmd?: boolean
+  systemdScope?: 'user' | 'system'
+}
+
+interface SystemctlCall {
+  command: string
+  xdgRuntimeDir: string
+  dbusSessionBusAddress: string
 }
 
 let server: Server
@@ -60,9 +74,15 @@ function createFixture(): Fixture {
   const configPath = join(sharedData, 'config.json')
   const memoryPath = join(sharedData, 'memories', 'u1', 'MEMORY.md')
   const dbPath = join(sharedData, 'napcat.db')
+  const homeDir = join(root, 'home')
+  const binDir = join(root, 'bin')
+  const systemctlLog = join(root, 'systemctl.log')
+  const sudoLog = join(root, 'sudo.log')
 
   mkdirSync(join(sharedData, 'memories', 'u1'), { recursive: true })
   mkdirSync(releaseRoot, { recursive: true })
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(binDir, { recursive: true })
   writeFileSync(configPath, '{"fixture":"config-must-survive"}\n', 'utf8')
   writeFileSync(memoryPath, '# Memory\n\n- fixture memory must survive deploys\n', 'utf8')
   writeFileSync(dbPath, 'fixture-sqlite-placeholder', 'utf8')
@@ -83,11 +103,41 @@ function createFixture(): Fixture {
   )
   chmodSync(restartScript, 0o755)
 
+  const systemctlScript = join(binDir, 'systemctl')
+  writeFileSync(
+    systemctlScript,
+    [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'printf \'%s\\t%s\\t%s\\n\' "$*" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" >> "${TEST_SYSTEMCTL_LOG}"',
+      '',
+    ].join('\n'),
+    { encoding: 'utf8', mode: 0o755 },
+  )
+  chmodSync(systemctlScript, 0o755)
+
+  const sudoScript = join(binDir, 'sudo')
+  writeFileSync(
+    sudoScript,
+    [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'printf \'%s\\n\' "$*" >> "${TEST_SUDO_LOG}"',
+      'exec "$@"',
+      '',
+    ].join('\n'),
+    { encoding: 'utf8', mode: 0o755 },
+  )
+  chmodSync(sudoScript, 0o755)
+
+  const template = readFileSync(serviceTemplatePath, 'utf8')
   const createRelease = (name: string): string => {
     const releaseDir = join(releaseRoot, name)
     mkdirSync(join(releaseDir, '.next'), { recursive: true })
+    mkdirSync(join(releaseDir, 'deploy', 'systemd'), { recursive: true })
     writeFileSync(join(releaseDir, '.next', 'BUILD_ID'), `build-${name}`, 'utf8')
     writeFileSync(join(releaseDir, 'package.json'), '{}', 'utf8')
+    writeFileSync(join(releaseDir, 'deploy', 'systemd', 'qqbot.service.template'), template, 'utf8')
     return releaseDir
   }
 
@@ -99,9 +149,13 @@ function createFixture(): Fixture {
     configPath,
     memoryPath,
     dbPath,
+    homeDir,
+    binDir,
     currentLink,
     restartScript,
     restartLog,
+    systemctlLog,
+    sudoLog,
     createRelease,
   }
 }
@@ -121,9 +175,13 @@ function runDeploy(options: RunOptions): Promise<DeployResult> {
     String(options.keepReleases ?? 5),
     '--health-timeout',
     String(options.healthTimeout ?? 5),
-    '--restart-cmd',
-    options.fixture.restartScript,
   ]
+  if (options.useRestartCmd ?? true) {
+    args.push('--restart-cmd', options.fixture.restartScript)
+  }
+  if (options.systemdScope) {
+    args.push('--systemd-scope', options.systemdScope)
+  }
 
   return new Promise((resolveResult) => {
     execFile(
@@ -134,11 +192,13 @@ function runDeploy(options: RunOptions): Promise<DeployResult> {
         timeout: 30_000,
         maxBuffer: 1024 * 1024,
         env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
-          HOME: process.env.HOME ?? tmpdir(),
+          PATH: `${options.fixture.binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          HOME: options.fixture.homeDir,
           NODE_ENV: process.env.NODE_ENV ?? 'test',
           TEST_CURRENT_LINK: options.fixture.currentLink,
           TEST_RESTART_LOG: options.fixture.restartLog,
+          TEST_SYSTEMCTL_LOG: options.fixture.systemctlLog,
+          TEST_SUDO_LOG: options.fixture.sudoLog,
         },
       },
       (error, stdout, stderr) => {
@@ -163,6 +223,29 @@ function readRestartTargets(fixture: Fixture): string[] {
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
+}
+
+function readSystemctlCalls(fixture: Fixture): SystemctlCall[] {
+  if (!existsSync(fixture.systemctlLog)) return []
+  return readFileSync(fixture.systemctlLog, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [command = '', xdgRuntimeDir = '', dbusSessionBusAddress = ''] = line.split('\t')
+      return { command, xdgRuntimeDir, dbusSessionBusAddress }
+    })
+}
+
+function readSudoCalls(fixture: Fixture): string[] {
+  if (!existsSync(fixture.sudoLog)) return []
+  return readFileSync(fixture.sudoLog, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+}
+
+function userUnitPath(fixture: Fixture): string {
+  return join(fixture.homeDir, '.config', 'systemd', 'user', 'qqbot.service')
 }
 
 describe('scripts/deploy-release.sh', () => {
@@ -230,6 +313,108 @@ describe('scripts/deploy-release.sh', () => {
     expect(existsSync(join(fixture.sharedData, 'logs'))).toBe(true)
     expect(existsSync(join(fixture.sharedData, 'memories'))).toBe(true)
     expect(readRestartTargets(fixture)).toEqual([releaseDir])
+  })
+
+  it('scope=user 自动渲染用户级 unit，并通过 systemctl --user 启动且不调用 sudo', async () => {
+    const fixture = createFixture()
+    const releaseDir = fixture.createRelease('release-01')
+
+    const result = await runDeploy({ fixture, releaseDir, useRestartCmd: false })
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0)
+    expect(readlinkSync(fixture.currentLink)).toBe(releaseDir)
+
+    const unit = readFileSync(userUnitPath(fixture), 'utf8')
+    expect(unit).not.toMatch(/^User=/m)
+    expect(unit).not.toMatch(/^Group=/m)
+    expect(unit).toContain('Environment=PATH=/usr/local/bin:/usr/bin:/bin')
+    expect(unit).toContain('Environment=NODE_ENV=production')
+    expect(unit).toContain('Environment=TZ=Asia/Shanghai')
+    expect(unit).toContain('Environment=PORT=8090')
+    expect(unit).toContain(`WorkingDirectory=${fixture.deployRoot}/current`)
+    expect(unit).toContain('ExecStart=/usr/local/bin/bun run start:prod')
+    expect(unit).toContain('Restart=always')
+    expect(unit).toContain('RestartSec=3')
+    expect(unit).toContain('WantedBy=default.target')
+    expect(unit).not.toContain('__DEPLOY_DIR__')
+    expect(unit).not.toContain('__PORT__')
+
+    const calls = readSystemctlCalls(fixture)
+    expect(calls.map((call) => call.command)).toEqual([
+      '--user daemon-reload',
+      '--user enable qqbot.service',
+      '--user restart qqbot.service',
+    ])
+    const uid = userInfo().uid
+    for (const call of calls) {
+      expect(call.xdgRuntimeDir).toBe(`/run/user/${uid}`)
+      expect(call.dbusSessionBusAddress).toBe(`unix:path=/run/user/${uid}/bus`)
+    }
+    expect(readSudoCalls(fixture)).toEqual([])
+  })
+
+  it('scope=user 下 unit 内容未变化时不会重写文件', async () => {
+    const fixture = createFixture()
+    const v1 = fixture.createRelease('release-01')
+    const first = await runDeploy({ fixture, releaseDir: v1, useRestartCmd: false })
+    expect(first.code, `${first.stdout}\n${first.stderr}`).toBe(0)
+
+    const unitPath = userUnitPath(fixture)
+    chmodSync(unitPath, 0o600)
+    const v2 = fixture.createRelease('release-02')
+    const second = await runDeploy({ fixture, releaseDir: v2, useRestartCmd: false })
+
+    expect(second.code, `${second.stdout}\n${second.stderr}`).toBe(0)
+    expect(statSync(unitPath).mode & 0o777).toBe(0o600)
+    expect(readSudoCalls(fixture)).toEqual([])
+  })
+
+  it('scope=user 健康检查失败回滚时通过 systemctl --user restart 重启旧版本', async () => {
+    const fixture = createFixture()
+    const v1 = fixture.createRelease('release-01')
+    const first = await runDeploy({ fixture, releaseDir: v1, useRestartCmd: false })
+    expect(first.code, `${first.stdout}\n${first.stderr}`).toBe(0)
+
+    healthStatus = 503
+    const v2 = fixture.createRelease('release-02')
+    const second = await runDeploy({
+      fixture,
+      releaseDir: v2,
+      useRestartCmd: false,
+      healthTimeout: 1,
+    })
+
+    expect(second.code).not.toBe(0)
+    expect(readlinkSync(fixture.currentLink)).toBe(v1)
+
+    const commands = readSystemctlCalls(fixture).map((call) => call.command)
+    expect(commands).toEqual([
+      '--user daemon-reload',
+      '--user enable qqbot.service',
+      '--user restart qqbot.service',
+      '--user daemon-reload',
+      '--user enable qqbot.service',
+      '--user restart qqbot.service',
+      '--user restart qqbot.service',
+    ])
+    expect(readSudoCalls(fixture)).toEqual([])
+  })
+
+  it('scope=system 保持 sudo systemctl 重启兼容路径且不写入用户级 unit', async () => {
+    const fixture = createFixture()
+    const releaseDir = fixture.createRelease('release-01')
+
+    const result = await runDeploy({
+      fixture,
+      releaseDir,
+      useRestartCmd: false,
+      systemdScope: 'system',
+    })
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0)
+    expect(existsSync(userUnitPath(fixture))).toBe(false)
+    expect(readSudoCalls(fixture)).toEqual(['systemctl restart qqbot'])
+    expect(readSystemctlCalls(fixture).map((call) => call.command)).toEqual(['restart qqbot'])
   })
 
   it('二次发布健康检查失败时自动回滚 current 到 v1 并以非 0 退出', async () => {

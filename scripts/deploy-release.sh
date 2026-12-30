@@ -8,11 +8,13 @@ set -euo pipefail
 DEPLOY_ROOT="/opt/qqbot"
 RELEASE_DIR=""
 SERVICE_NAME="qqbot"
+SERVICE_PORT="8090"
 HEALTH_URL="http://127.0.0.1:8090/login"
 KEEP_RELEASES="5"
 HEALTH_TIMEOUT="30"
 RESTART_CMD=""
 RESTART_CMD_SET="0"
+SYSTEMD_SCOPE="${SYSTEMD_SCOPE:-user}"
 
 log() {
   printf '[deploy] %s\n' "${1}"
@@ -41,7 +43,8 @@ usage() {
   --health-url <url>         健康检查地址（默认: http://127.0.0.1:8090/login）
   --keep-releases <n>        成功发布后保留的最近版本数（默认: 5）
   --health-timeout <sec>     健康检查超时秒数（默认: 30）
-  --restart-cmd <cmd>        重启命令（默认: sudo systemctl restart <service>）
+  --systemd-scope <scope>    systemd 作用域: user|system（默认: user，可用 SYSTEMD_SCOPE）
+  --restart-cmd <cmd>        覆盖重启命令（默认: user 自动安装并重启用户级服务；system 使用 sudo systemctl restart）
   -h, --help                 显示帮助
 
 目录约定:
@@ -126,6 +129,15 @@ while [[ ${#} -gt 0 ]]; do
       RESTART_CMD_SET="1"
       shift
       ;;
+    --systemd-scope)
+      require_value "${1}" "${#}"
+      SYSTEMD_SCOPE="${2}"
+      shift 2
+      ;;
+    --systemd-scope=*)
+      SYSTEMD_SCOPE="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -141,14 +153,19 @@ done
 [[ -n "${DEPLOY_ROOT}" ]] || fail "--deploy-root 不能为空"
 [[ -n "${SERVICE_NAME}" ]] || fail "--service-name 不能为空"
 [[ "${SERVICE_NAME}" =~ ^[A-Za-z0-9_.@-]+$ ]] || fail "service name 含非法字符: ${SERVICE_NAME}"
+case "${SYSTEMD_SCOPE}" in
+  user|system) ;;
+  *) fail "--systemd-scope 必须为 user 或 system: ${SYSTEMD_SCOPE}" ;;
+esac
 [[ "${KEEP_RELEASES}" =~ ^[1-9][0-9]*$ ]] || fail "--keep-releases 必须为正整数"
 [[ "${HEALTH_TIMEOUT}" =~ ^[0-9]+$ ]] || fail "--health-timeout 必须为非负整数"
 [[ "${HEALTH_URL}" =~ ^https?:// ]] || fail "--health-url 必须以 http:// 或 https:// 开头"
 
-if [[ "${RESTART_CMD_SET}" == "0" ]]; then
+if [[ "${RESTART_CMD_SET}" == "1" ]]; then
+  [[ -n "${RESTART_CMD}" ]] || fail "--restart-cmd 不能为空"
+elif [[ "${SYSTEMD_SCOPE}" == "system" ]]; then
   RESTART_CMD="sudo systemctl restart ${SERVICE_NAME}"
 fi
-[[ -n "${RESTART_CMD}" ]] || fail "--restart-cmd 不能为空"
 
 command -v curl >/dev/null 2>&1 || fail "未找到 curl，无法执行健康检查"
 
@@ -220,6 +237,59 @@ switch_current() {
 
 run_restart() {
   bash -c "${RESTART_CMD}"
+}
+
+render_user_unit() {
+  local template_path="${RELEASE_DIR}/deploy/systemd/qqbot.service.template"
+  [[ -n "${HOME:-}" ]] || {
+    warn "HOME 未设置，无法写入用户级 systemd unit"
+    return 1
+  }
+  local unit_dir="${HOME}/.config/systemd/user"
+  local unit_path="${unit_dir}/${SERVICE_NAME}.service"
+  local temp_path="${unit_dir}/.${SERVICE_NAME}.service.tmp.${$}"
+  local line=""
+
+  [[ -f "${template_path}" ]] || {
+    warn "未找到用户级 systemd 模板: ${template_path}"
+    return 1
+  }
+  mkdir -p "${unit_dir}" || return 1
+  rm -f "${temp_path}" || return 1
+  if ! {
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line//__DEPLOY_DIR__/${DEPLOY_ROOT}}"
+      line="${line//__PORT__/${SERVICE_PORT}}"
+      printf '%s\n' "${line}"
+    done
+  } < "${template_path}" > "${temp_path}"; then
+    rm -f "${temp_path}"
+    return 1
+  fi
+
+  if [[ ! -f "${unit_path}" ]] || ! cmp -s "${temp_path}" "${unit_path}"; then
+    chmod 0644 "${temp_path}" || {
+      rm -f "${temp_path}"
+      return 1
+    }
+    mv -f "${temp_path}" "${unit_path}" || {
+      rm -f "${temp_path}"
+      return 1
+    }
+    log "已写入用户级 systemd unit: ${unit_path}"
+  else
+    rm -f "${temp_path}" || return 1
+    log "用户级 systemd unit 未变化: ${unit_path}"
+  fi
+}
+
+configure_user_systemd() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+  render_user_unit || return 1
+  systemctl --user daemon-reload || return 1
+  systemctl --user enable "${SERVICE_NAME}.service" || return 1
 }
 
 wait_for_health() {
@@ -315,6 +385,14 @@ cleanup_old_releases() {
 
 log "原子切换 current -> ${RELEASE_DIR}"
 switch_current "${RELEASE_DIR}"
+
+if [[ "${RESTART_CMD_SET}" == "0" && "${SYSTEMD_SCOPE}" == "user" ]]; then
+  RESTART_CMD="systemctl --user restart ${SERVICE_NAME}.service"
+  log "自动配置用户级 systemd 服务: ${SERVICE_NAME}.service"
+  if ! configure_user_systemd; then
+    rollback "用户级 systemd 服务配置失败"
+  fi
+fi
 
 log "执行重启命令: ${SERVICE_NAME}"
 if ! run_restart; then
