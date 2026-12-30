@@ -8,8 +8,8 @@
 
 ```text
 GitHub Actions (ubuntu-latest)
-  CI: bun install / tsc / test / build
-  Deploy verify-and-build: 同上，并打包 qqbot-release.tar.gz（artifact）
+  CI（pull_request / 手动触发）: bun install / tsc / test / build
+  Deploy verify-and-build（push main / 手动触发）: 同上，并打包 qqbot-release.tar.gz（artifact）
           │ SSH / SCP
           ▼
 2C2G Linux 服务器 /opt/qqbot
@@ -136,9 +136,9 @@ GitHub 工作流还会把 `DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLO
 
 ## 4. 触发发布与手动触发
 
-- **自动发布**：推送到 `main` 后，`.github/workflows/deploy.yml` 先执行 `verify-and-build`，全部通过后才进入 `deploy`。
+- **自动发布**：推送到 `main` 后仅触发 `.github/workflows/deploy.yml`，先执行 `verify-and-build`，全部通过后才进入 `deploy`，不再额外触发独立 CI。
 - **手动发布**：在 GitHub 仓库进入 `Actions → Deploy → Run workflow`，分支选择 `main`，点击运行。`deploy` Job 仅允许从 `main` 发布。
-- **独立 CI**：`.github/workflows/ci.yml` 在 `main` 的 `push` / `pull_request` 和手动触发时执行安装、脚本语法检查、TypeScript 检查、全量测试和构建；同一分支的新提交会取消旧 CI。
+- **独立 CI**：`.github/workflows/ci.yml` 仅在指向 `main` 的 `pull_request` 和手动触发（`workflow_dispatch`）时执行安装、脚本语法检查、TypeScript 检查、全量测试和构建；同一分支的新提交会取消旧 CI。推送 `main` 不再触发 CI，避免与 Deploy 的 `verify-and-build` 重复跑测试和构建。
 - `deploy` 的 `verify-and-build` 同样会执行上述门禁，并将白名单发布包作为 artifact 传给部署 Job；部署 Job 不会在服务器上执行测试或构建。
 
 ## 5. 手动回滚与排查
