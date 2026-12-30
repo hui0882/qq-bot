@@ -20,12 +20,12 @@ GitHub Actions (ubuntu-latest)
   ~/.config/systemd/user/<service>.service           发布脚本自动渲染的用户级 unit
 ```
 
-发布包只按白名单包含 `.next/`、`public/`、`src/`、`scripts/`、`deploy/`、`package.json`、`bun.lock`、`next.config.ts`、`tsconfig.json`，严格排除 `data/`、`.env*`、`.git/`、`node_modules/`、`docs/`。服务器收到新版本后执行：
+发布包只按白名单包含 `.next/`、`public/`、`src/`、`scripts/`、`deploy/`、`package.json`、`bun.lock`、`next.config.mjs`、`tsconfig.json`，严格排除 `data/`、`.env*`、`.git/`、`node_modules/`、`docs/`。服务器收到新版本后执行：
 
-1. `bun install --production --frozen-lockfile`（按服务器 Node 22 / glibc 安装匹配的 `better-sqlite3` 原生依赖）。
+1. `bun install --production --frozen-lockfile`（按服务器 Node 22 / glibc 安装匹配的 `better-sqlite3` 原生依赖，不安装 TypeScript 等 devDependencies）。
 2. `scripts/deploy-release.sh` 将 `<release>/data` 软链到 `<DEPLOY_PATH>/shared/data`；不会覆盖或清空已有配置、SQLite、记忆和日志。
 3. 使用临时软链 + `rename` 原子切换 `<DEPLOY_PATH>/current`。
-4. 未传 `--restart-cmd` 且 systemd 作用域为 `user` 时，自动从当前 release 的 `deploy/systemd/qqbot.service.template` 渲染 `~/.config/systemd/user/<service>.service`，再执行 `systemctl --user daemon-reload && systemctl --user enable <service>.service && systemctl --user restart <service>.service`。
+4. 未传 `--restart-cmd` 且 systemd 作用域为 `user` 时，自动从当前 release 的 `deploy/systemd/qqbot.service.template` 渲染 `~/.config/systemd/user/<service>.service`，再执行 `systemctl --user daemon-reload && systemctl --user enable <service>.service && systemctl --user restart <service>.service`；服务直接运行 `bun run start`，不再在云端触发 `bun run build`。
 5. 轮询 `http://127.0.0.1:8090/login` 直到 HTTP 200；健康检查失败时自动把 `current` 切回上一个版本，并再次执行 `systemctl --user restart <service>.service`。成功时只保留最近 5 个 release（当前版本和上一个回滚版本始终受保护）。
 
 ## 2. 首次服务器初始化
@@ -105,9 +105,11 @@ install -m 0600 /dev/null /home/wuxidixi/qqbot/shared/data/config.json
 - `Environment=TZ=Asia/Shanghai`
 - `Environment=PORT=8090`
 - `WorkingDirectory=<DEPLOY_PATH>/current`
-- `ExecStart=/usr/local/bin/bun run start:prod`
+- `ExecStart=/usr/local/bin/bun run start`
 - `Restart=always`、`RestartSec=3`、`TimeoutStopSec=30`、`MemoryMax=1536M`
 - 可选调试开关：取消 `# Environment=NAPCAT_OUTBOUND_DRY_RUN=1` 的注释后，出站消息只写日志、不实际发送；排查完成后务必恢复注释并重启服务。
+
+云端只消费 GitHub Runner 预构建的 `.next`，严禁在 systemd 启动时再次执行 `next build`。配置文件名使用 `next.config.mjs` 而非 `next.config.ts`，避免 Next.js 在加载 TypeScript 配置时因缺少 `typescript` 而尝试安装依赖。
 
 首次部署前不要手动执行 `systemctl --user start qqbot.service`，因为此时 `current` 尚不存在；第一次发布脚本会先切换 `current`，再自动安装 unit、启用并重启服务。
 

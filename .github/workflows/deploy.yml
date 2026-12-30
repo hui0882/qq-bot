@@ -65,7 +65,7 @@ jobs:
 
           mkdir -p "${stage_dir}/public"
           cp -a .next "${stage_dir}/.next"
-          cp -a src scripts deploy package.json bun.lock next.config.ts tsconfig.json "${stage_dir}/"
+          cp -a src scripts deploy package.json bun.lock next.config.mjs tsconfig.json "${stage_dir}/"
           if [[ -d public ]]; then
             cp -a public/. "${stage_dir}/public/"
           fi

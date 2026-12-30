@@ -1,6 +1,5 @@
-import type { NextConfig } from "next";
-
-const nextConfig: NextConfig = {
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   // 将 QQ 官方机器人 SDK 保留为服务端外部依赖，避免打包 axios/log4js 等 CJS 依赖
   serverExternalPackages: ['qq-official-bot'],
   // Exclude data directory from compilation

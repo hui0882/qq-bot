@@ -16,7 +16,7 @@ Environment=PORT=__PORT__
 # Environment=NAPCAT_OUTBOUND_DRY_RUN=1
 
 WorkingDirectory=__DEPLOY_DIR__/current
-ExecStart=/usr/local/bin/bun run start:prod
+ExecStart=/usr/local/bin/bun run start
 
 Restart=always
 RestartSec=3
