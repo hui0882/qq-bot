@@ -71,7 +71,9 @@ jobs:
           fi
 
           # 白名单打包，严格排除 data、.env*、.git、node_modules、docs 等非运行内容。
-          tar -C "${stage_dir}" -czf qqbot-release.tar.gz .
+          tar -C "${stage_dir}" -czf qqbot-release.tar.gz \
+            --exclude=.next/cache --exclude=.next/trace .
+          ls -lh qqbot-release.tar.gz
 
           if tar -tzf qqbot-release.tar.gz | sed 's#^\./##' | grep -Eq '^(data|docs|node_modules|\.git|\.env)(/|$)'; then
             echo "Refusing to package forbidden path" >&2
@@ -93,7 +95,7 @@ jobs:
     needs: verify-and-build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     env:
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -148,11 +150,13 @@ jobs:
           ssh -i "${HOME}/.ssh/qqbot_deploy" -p "${DEPLOY_PORT}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p -- '${remote_release}'"
 
-          scp -i "${HOME}/.ssh/qqbot_deploy" -P "${DEPLOY_PORT}" \
+          scp -C -i "${HOME}/.ssh/qqbot_deploy" -P "${DEPLOY_PORT}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             release-artifact/qqbot-release.tar.gz \
             "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_release}/qqbot-release.tar.gz"
 
@@ -167,7 +171,7 @@ jobs:
           ssh -i "${HOME}/.ssh/qqbot_deploy" -p "${DEPLOY_PORT}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="${HOME}/.ssh/qqbot_known_hosts" -o ConnectTimeout=10 \
-            -o ServerAliveInterval=30 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
             "bash -s -- '${remote_release}' '${DEPLOY_PATH}' '${DEPLOY_SERVICE_NAME}'" <<'REMOTE'
           set -euo pipefail
